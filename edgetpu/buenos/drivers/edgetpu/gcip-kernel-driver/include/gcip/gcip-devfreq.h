@@ -76,7 +76,7 @@ struct gcip_devfreq {
 	 * Lock to protect the min and max freq range calculation in the notifier callbacks for
 	 * DEV_PM_QOS{MIN.MAX}_FREQUENCY. When user writes on {min,max}_freq sysfs node exposed by
 	 * devfreq framework, it updates the DEV_PM_QOS{MIN.MAX}_FREQUENCY resulting in execution
-	 * of respective registered notifier callabcks. For avoiding race condition when both the
+	 * of respective registered notifier callbacks. For avoiding race condition when both the
 	 * {min,max}_freq nodes are updated around same time, lock will ensure the atomic min/max
 	 * frequency range calculation in the notifier callbacks.
 	 */

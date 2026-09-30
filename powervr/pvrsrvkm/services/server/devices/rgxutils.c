@@ -51,7 +51,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "pvrsrv.h"
 #include "sync_internal.h"
 #include "rgxfwutils.h"
-#include "rgxlayer.h"
+#include "rgxhal.h"
 #include "rgxmmudefs_km.h"
 #include "rgxta3d.h"
 #include "devicemem_server.h"
@@ -224,6 +224,18 @@ PHYS_HEAP_POLICY RGXPhysHeapGetLMAPolicy(PHYS_HEAP_USAGE_FLAGS ui32UsageFlags, P
 {
 	PHYS_HEAP_POLICY ui32Policy;
 
+	if (BITMASK_ANY(ui32UsageFlags,
+		(PHYS_HEAP_USAGE_FW_SHARED    |
+		 PHYS_HEAP_USAGE_FW_PREMAP_PT |
+		 PHYS_HEAP_USAGE_FW_CODE      |
+		 PHYS_HEAP_USAGE_FW_PRIV_DATA |
+		 PHYS_HEAP_USAGE_FW_PRIV_RODATA)))
+	{
+		/* b/488947008 : FW/LMA heaps cannot allow NONCONTIG allocations as
+		 * the KMD can not map these into the FW.  */
+		return PHYS_HEAP_POLICY_DEFAULT;
+	}
+
 	if (OSIsMapPhysNonContigSupported())
 	{
 		ui32Policy = PHYS_HEAP_POLICY_ALLOC_ALLOW_NONCONTIG;
@@ -323,7 +335,7 @@ IMG_UINT32 RGXCalcMListSize(PVRSRV_DEVICE_NODE *psDeviceNode,
 	PVR_UNREFERENCED_PARAMETER(psDevInfo);
 	/*
 	 *  Assert if Size of PB exceeds maximum theoretical limit
-	 *  RGX_PM_MAX_PB_VIRT_ADDR_SPACE represents the 16G address space#
+	 *  RGX_PM_MAX_PB_VIRT_ADDR_SPACE represents the 16G address space.
 	 */
 	PVR_ASSERT(ui64MaxLocalPBSize+ui64MaxGlobalPBSize <= RGX_PM_MAX_PB_VIRT_ADDR_SPACE);
 
@@ -482,8 +494,8 @@ return_error:
 
 /* Check if all global freelists have the same size and if all local freelists have the same size. */
 PVRSRV_ERROR ValidateFreeListSizes(RGX_FREELIST* apsFreeLists[RGXMKIF_NUM_RTDATA_FREELISTS],
-                                   IMG_UINT32*   pui32LocalFLMaxPages,
-                                   IMG_UINT32*   pui32GlobalFLMaxPages)
+                                   IMG_DEVMEM_SIZE_T*   pui64LocalFLMaxPages,
+                                   IMG_DEVMEM_SIZE_T*   pui64GlobalFLMaxPages)
 {
 	IMG_UINT32 i,j;
 	PVRSRV_ERROR eError = PVRSRV_OK;
@@ -509,8 +521,8 @@ PVRSRV_ERROR ValidateFreeListSizes(RGX_FREELIST* apsFreeLists[RGXMKIF_NUM_RTDATA
 		}
 	}
 
-	*pui32LocalFLMaxPages = ui32LocalFLMaxPages;
-	*pui32GlobalFLMaxPages = ui32GlobalFLMaxPages;
+	*pui64LocalFLMaxPages = ui32LocalFLMaxPages;
+	*pui64GlobalFLMaxPages = ui32GlobalFLMaxPages;
 
 	return eError;
 }
@@ -566,13 +578,17 @@ AcquireValidateRefCriticalBuffer(PVRSRV_DEVICE_NODE*     psDevNode,
 	    "%s: Validation of critical PMR failed: %s",
 	    __func__, PVRSRVGetErrorString(eError));
 
-	/* Check exclusive flag and set if possible */
-	if (!PMR_SetExclusiveUse(*ppsPMR, IMG_TRUE))
+
+	PMRLockPMR(*ppsPMR);
+
+	/* Check map count and exclusive flag and set if possible */
+	if ((PMR_GetGpuMapCount(*ppsPMR) > 1) ||
+	    !PMR_SetExclusiveUse(*ppsPMR, IMG_TRUE))
 	{
 		PVR_DPF((PVR_DBG_ERROR,
-		     "%s: Critical PMR already in use (exclusive flag)!",
+		     "%s: Critical PMR already in use (exclusive flag/map count)!",
 		     __func__));
-		PVR_GOTO_WITH_ERROR(eError, PVRSRV_ERROR_INVALID_PARAMS, RollbackReservationMapping);
+		PVR_GOTO_WITH_ERROR(eError, PVRSRV_ERROR_INVALID_PARAMS, RollbackPMRLock);
 	}
 
 	/* If no error on validation ref the PMR */
@@ -581,10 +597,15 @@ AcquireValidateRefCriticalBuffer(PVRSRV_DEVICE_NODE*     psDevNode,
 	    "%s: Cannot ref critical PMR: %s",
 	    __func__, PVRSRVGetErrorString(eError));
 
+	/* Unlock here to simplify error handling */
+	PMRUnlockPMR(*ppsPMR);
+
 	return PVRSRV_OK;
 
 UnsetExclusive:
 	PMR_SetExclusiveUse(*ppsPMR, IMG_FALSE);
+RollbackPMRLock:
+	PMRUnlockPMR(*ppsPMR);
 RollbackReservationMapping:
 	DevmemIntUnLockReservationMapping(psReservation);
 RollbackReservationAcquire:
@@ -603,8 +624,10 @@ void UnrefAndReleaseCriticalBuffer(DEVMEMINT_RESERVATION* psReservation)
 	eError = DevmemIntGetReservationData(psReservation, &psPMR, &sUnused);
 	PVR_LOG_IF_ERROR(eError, "DevmemIntGetReservationData");
 
+	PMRLockPMR(psPMR);
 	/* Ignore return value. Clearing the flag cannot fail. */
 	PMR_SetExclusiveUse(psPMR, IMG_FALSE);
+	PMRUnlockPMR(psPMR);
 
 	eError = PMRUnrefPMR(psPMR);
 	PVR_LOG_IF_ERROR(eError, "PMRUnrefPMR");

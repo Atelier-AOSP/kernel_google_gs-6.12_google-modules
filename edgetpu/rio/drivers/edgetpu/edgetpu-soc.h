@@ -74,7 +74,7 @@ void edgetpu_soc_pm_dump_block_state(struct edgetpu_dev *etdev);
 /**
  * edgetpu_soc_handle_reverse_kci() - Handle Reverse KCI commands for SoC family.
  * @etdev: The edgetpu device object.
- * @resp: The GCIP KCI response obeject which contains the RKCI information.
+ * @resp: The GCIP KCI response object which contains the RKCI information.
  *
  * This will get called from the system's work queue.
  * Code should not block for extended periods of time.

@@ -1,7 +1,7 @@
 /*
  * DHD debugability packet logging support
  *
- * Copyright (C) 2025, Broadcom.
+ * Copyright (C) 2026, Broadcom.
  *
  *      Unless you and Broadcom execute a separate written software license
  * agreement governing use of this software, this software is licensed to you
@@ -22,8 +22,6 @@
  *
  * $Id$
  */
-
-#include <linux/sched/clock.h>
 
 #include <typedefs.h>
 #include <osl.h>

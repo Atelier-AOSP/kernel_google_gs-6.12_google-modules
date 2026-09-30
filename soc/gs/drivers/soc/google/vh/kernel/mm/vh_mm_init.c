@@ -7,19 +7,30 @@
  */
 
 #include "linux/cpumask.h"
+#include "linux/delay.h"
 #include "linux/spinlock.h"
 #include <linux/kobject.h>
 #include <linux/module.h>
+#include <linux/sched.h>
 #include <linux/string.h>
 #include <linux/swap.h>
 #include <trace/hooks/mm.h>
 #include <trace/hooks/vmscan.h>
 #include <uapi/linux/sched/types.h>
+#include <linux/sched/rt.h>
 
-#include "../../include/pixel_mm_hint.h"
-#include "../../include/pixel_mm.h"
+#include "pixel_mm_hint.h"
+#include "pixel_mm.h"
+#include "cma.h"
+#include "deferred-free-helper.h"
+
+#define READ_SWAP_CACHE_ASYNC_SPIN_COUNT 8
+#define READ_SWAP_CACHE_ASYNC_DELAY_US 5
+#define READ_SWAP_CACHE_ASYNC_SLEEP_MIN 10
+#define READ_SWAP_CACHE_ASYNC_SLEEP_MAX 15
 
 static struct task_struct *tsk_kswapd, *tsk_kcompactd;
+static atomic_t gup_longterm_pinning_count = ATOMIC_INIT(0);
 static atomic_t gup_longterm_lock_fail_count = ATOMIC_INIT(0);
 
 /*
@@ -55,6 +66,24 @@ static int task_set_uclamp_min(struct task_struct *tsk, const char *buf)
 
 	sched_attr.sched_flags = SCHED_FLAG_UTIL_CLAMP_MIN | SCHED_FLAG_KEEP_ALL;
 	sched_attr.sched_util_min = val;
+
+	if (tsk)
+		ret = sched_setattr_nocheck(tsk, &sched_attr);
+
+	return ret;
+}
+
+static int task_set_uclamp_max(struct task_struct *tsk, const char *buf)
+{
+	struct sched_attr sched_attr = {0};
+	int ret = -EINVAL;
+	u32 val = 0;
+
+	if (kstrtou32(buf, 10, &val))
+		return ret;
+
+	sched_attr.sched_flags = SCHED_FLAG_UTIL_CLAMP_MAX | SCHED_FLAG_KEEP_ALL;
+	sched_attr.sched_util_max = val;
 
 	if (tsk)
 		ret = sched_setattr_nocheck(tsk, &sched_attr);
@@ -152,6 +181,36 @@ static ssize_t kswapd_uclamp_min_store(struct kobject *kobj,
 	return ret ? ret : len;
 }
 VENDOR_MM_RW(kswapd_uclamp_min);
+
+static ssize_t kswapd_uclamp_max_show(struct kobject *kobj,
+				 struct kobj_attribute *attr, char *buf)
+{
+	u32 val = 0;
+
+	if (tsk_kswapd && (tsk_kswapd->flags & PF_KSWAPD)) {
+		val = tsk_kswapd->uclamp_req[UCLAMP_MAX].value;
+		return sysfs_emit(buf, "%u\n", val);
+	}
+	/* we should never get here */
+	WARN_ON(1);
+	return -ESRCH;
+}
+
+static ssize_t kswapd_uclamp_max_store(struct kobject *kobj,
+		struct kobj_attribute *attr, const char *buf, size_t len)
+{
+	int ret;
+
+	if (tsk_kswapd) {
+		ret = task_set_uclamp_max(tsk_kswapd, buf);
+	} else {
+		WARN_ON_ONCE(1);
+		return -ESRCH;
+	}
+
+	return ret ? ret : len;
+}
+VENDOR_MM_RW(kswapd_uclamp_max);
 
 static bool is_kcompactd(struct task_struct *tsk)
 {
@@ -281,17 +340,22 @@ static void vh_swap_writepage(void *data,
 	*sis_flag &= ~SWP_SYNCHRONOUS_IO;
 }
 
-/*
- * For allocations larger than a page, skip direct reclaim to prevent potential
- * latency spikes unless the caller specifies __GFP_RETRY_MAYFAIL. This aligns
- * with the upstream kernel's behavior. See:
- * https://source.corp.google.com/h/android/kernel/common/+/46459154f9979387486fb5f50e4aa425e33a306c
- */
 static void vh_kvmalloc_high_order_skip_direct_reclaim(void *data,
-		size_t size, gfp_t *gfp_flags, bool *use_vmalloc)
+		unsigned int order, gfp_t *gfp_flags)
 {
-	if (size > PAGE_SIZE && !(*gfp_flags & __GFP_RETRY_MAYFAIL))
+	/*
+	 * If the allocation order exceeds the threshold, clear
+	 * __GFP_DIRECT_RECLAIM to prevent potential latency spikes from
+	 * direct reclaim.
+	 */
+	if (order > PAGE_ALLOC_COSTLY_ORDER)
 		*gfp_flags &= ~__GFP_DIRECT_RECLAIM;
+}
+
+static void vh_customize_longterm_pinnable(void *data, struct folio *folio,
+					   bool *is_longterm_pinnable)
+{
+	atomic_inc(&gup_longterm_pinning_count);
 }
 
 static void rvh_gup_longterm_locked(void *data,
@@ -392,12 +456,139 @@ static ssize_t fail_of_gup_longterm_locked_store(struct kobject *kobj,
 
 VENDOR_MM_RW(fail_of_gup_longterm_locked);
 
+static ssize_t gup_longterm_locked_count_show(struct kobject *kobj,
+					      struct kobj_attribute *attr,
+					      char *buf)
+{
+	return sysfs_emit(buf, "%u\n", atomic_read(&gup_longterm_pinning_count));
+}
+
+static ssize_t gup_longterm_locked_count_store(struct kobject *kobj,
+					       struct kobj_attribute *attr,
+					       const char *buf,
+					       size_t len)
+{
+	int ret = -EINVAL;
+	u32 val = 0;
+
+	if (kstrtou32(buf, 10, &val))
+		return ret;
+	atomic_set(&gup_longterm_pinning_count, val);
+	return len;
+}
+
+VENDOR_MM_RW(gup_longterm_locked_count);
+
+static ssize_t deferred_free_thread_nice_show(struct kobject *kobj,
+						struct kobj_attribute *attr,
+						char *buf)
+{
+	if (freelist_task)
+		return sysfs_emit(buf, "%d\n", task_nice(freelist_task));
+
+	return -ESRCH;
+}
+
+static ssize_t deferred_free_thread_nice_store(struct kobject *kobj,
+						struct kobj_attribute *attr,
+						const char *buf,
+						size_t len)
+{
+	int nice;
+
+	if (kstrtoint(buf, 10, &nice))
+		return -EINVAL;
+
+	if (nice < MIN_NICE)
+		nice = MIN_NICE;
+	if (nice > MAX_NICE)
+		nice = MAX_NICE;
+
+	if (freelist_task) {
+		sched_set_normal(freelist_task, nice);
+	} else {
+		WARN_ON_ONCE(1);
+		return -ESRCH;
+	}
+
+	return len;
+}
+
+VENDOR_MM_RW(deferred_free_thread_nice);
+
+static void rvh_read_swap_cache_async_schedule_timeout(void *data, size_t *count, bool *skip)
+{
+	*skip = true;
+
+	//spin before sleep
+	if (*count < READ_SWAP_CACHE_ASYNC_SPIN_COUNT) {
+		*count = *count + 1;
+		udelay(READ_SWAP_CACHE_ASYNC_DELAY_US);
+		return;
+	}
+
+	usleep_range(READ_SWAP_CACHE_ASYNC_SLEEP_MIN, READ_SWAP_CACHE_ASYNC_SLEEP_MAX);
+}
+
+static bool rt_disallow_wmark_bypass;
+
+static ssize_t rt_disallow_wmark_bypass_show(struct kobject *kobj,
+					     struct kobj_attribute *attr,
+					     char *buf)
+{
+	return sysfs_emit(buf, "%d\n", rt_disallow_wmark_bypass);
+}
+
+static ssize_t rt_disallow_wmark_bypass_store(struct kobject *kobj,
+					      struct kobj_attribute *attr,
+					      const char *buf,
+					      size_t len)
+{
+	bool val;
+
+	if (kstrtobool(buf, &val))
+		return -EINVAL;
+
+	rt_disallow_wmark_bypass = val;
+	return len;
+}
+
+VENDOR_MM_RW(rt_disallow_wmark_bypass);
+
+#ifndef ALLOC_OOM
+#define ALLOC_OOM		0x08
+#endif
+#ifndef ALLOC_NON_BLOCK
+#define ALLOC_NON_BLOCK		0x10
+#endif
+#ifndef ALLOC_MIN_RESERVE
+#define ALLOC_MIN_RESERVE	0x20
+#endif
+#ifndef ALLOC_HIGHATOMIC
+#define ALLOC_HIGHATOMIC	0x200
+#endif
+#ifndef ALLOC_RESERVES
+#define ALLOC_RESERVES		(ALLOC_NON_BLOCK|ALLOC_MIN_RESERVE|ALLOC_HIGHATOMIC|ALLOC_OOM)
+#endif
+
+static void vh_calc_alloc_flags(void *data, gfp_t gfp_mask,
+				unsigned int *alloc_flags, bool *bypass)
+{
+	if (rt_disallow_wmark_bypass && rt_task(current) && in_task() &&
+	    !(current->flags & PF_KTHREAD))
+		*alloc_flags &= ~ALLOC_RESERVES;
+}
+
 static struct attribute *vendor_mm_attrs[] = {
 	&kswapd_cpu_affinity_attr.attr,
+	&rt_disallow_wmark_bypass_attr.attr,
 	&kswapd_uclamp_min_attr.attr,
+	&kswapd_uclamp_max_attr.attr,
 	&kcompactd_cpu_affinity_attr.attr,
 	&kcompactd_uclamp_min_attr.attr,
 	&fail_of_gup_longterm_locked_attr.attr,
+	&gup_longterm_locked_count_attr.attr,
+	&deferred_free_thread_nice_attr.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(vendor_mm);
@@ -431,8 +622,6 @@ static int init_get_kswapd_kcompactd_tasks(void)
 
 struct kobject *vendor_mm_kobj;
 EXPORT_SYMBOL_GPL(vendor_mm_kobj);
-
-extern int pixel_mm_cma_sysfs(struct kobject *parent);
 
 static int vh_mm_init(void)
 {
@@ -484,7 +673,7 @@ static int vh_mm_init(void)
 	if (ret)
 		goto out_err;
 
-	ret = register_trace_android_vh_kvmalloc_node_use_vmalloc(
+	ret = register_trace_android_vh_adjust_kvmalloc_flags(
 		vh_kvmalloc_high_order_skip_direct_reclaim, NULL);
 	if (ret)
 		goto out_err;
@@ -508,7 +697,41 @@ static int vh_mm_init(void)
 	if (ret)
 		goto out_err;
 
+	ret = register_trace_android_vh_do_sync_mmap_readahead(vh_do_sync_mmap_readahead, NULL);
+	if (ret)
+		goto out_err;
+
 	ret = register_trace_android_rvh_gup_longterm_locked(rvh_gup_longterm_locked, NULL);
+	if (ret)
+		goto out_err;
+
+	ret = register_trace_android_vh_mm_customize_longterm_pinnable(
+			vh_customize_longterm_pinnable, NULL);
+	if (ret)
+		goto out_err;
+
+	ret = register_trace_android_vh_page_cache_readahead_start(
+				vh_page_cache_readahead_start, NULL);
+	if (ret)
+		goto out_err;
+
+	ret = register_trace_android_vh_page_cache_ra_order_bypass(
+				vh_page_cache_ra_order_bypass, NULL);
+	if (ret)
+		goto out_err;
+
+	ret = register_trace_android_vh_ra_alloc_retry(
+				vh_ra_alloc_retry, NULL);
+	if (ret)
+		goto out_err;
+
+	ret = register_trace_android_rvh_read_swap_cache_async_timeout
+			(rvh_read_swap_cache_async_schedule_timeout, NULL);
+	if (ret)
+		goto out_err;
+
+	ret = register_trace_android_vh_calc_alloc_flags(
+				vh_calc_alloc_flags, NULL);
 	if (ret)
 		goto out_err;
 

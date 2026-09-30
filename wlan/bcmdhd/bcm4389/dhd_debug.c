@@ -1,7 +1,7 @@
 /*
  * DHD debugability support
  *
- * Copyright (C) 2025, Broadcom.
+ * Copyright (C) 2026, Broadcom.
  *
  *      Unless you and Broadcom execute a separate written software license
  * agreement governing use of this software, this software is licensed to you
@@ -23,9 +23,6 @@
  * $Id$
  */
 
-#ifdef DHD_PKT_LOGGING_DBGRING
-#include <linux/sched/clock.h>
-#endif
 #include <typedefs.h>
 #include <osl.h>
 #include <bcmutils.h>

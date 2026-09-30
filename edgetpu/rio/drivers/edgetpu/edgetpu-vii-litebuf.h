@@ -54,7 +54,7 @@ struct edgetpu_vii_litebuf_command {
 	/*
 	 * Possible command payloads based on @type.
 	 *
-	 * Note that litebufs can only be parsed if they are 16-byte aliged. The driver does not
+	 * Note that litebufs can only be parsed if they are 16-byte aligned. The driver does not
 	 * enforce this alignment for packets en route to the mailbox queue, since the driver does
 	 * not access the litebuf. Since the mailbox queues and packet size are 16-byte aligned,
 	 * the packet will always be parsable by firmware from the queue.
@@ -103,7 +103,7 @@ struct edgetpu_vii_litebuf_response {
 	/*
 	 * Possible response payloads based on @type.
 	 *
-	 * Note that litebufs can only be parsed if they are 16-byte aliged. The driver does not
+	 * Note that litebufs can only be parsed if they are 16-byte aligned. The driver does not
 	 * enforce this alignment for packets en route from the mailbox queue, since the driver
 	 * does not access the litebuf. User-space clients consuming responses are responsible for
 	 * providing 16-byte aligned buffers for the driver to copy responses to.

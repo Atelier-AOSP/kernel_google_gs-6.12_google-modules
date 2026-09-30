@@ -137,7 +137,7 @@ static void pvr_sw_fence_release(struct dma_fence *fence)
 	atomic_dec(&pvr_sw_fence->fence_context->fence_count);
 	kref_put(&pvr_sw_fence->fence_context->kref,
 		pvr_sw_fence_context_destroy_kref);
-	kfree(pvr_sw_fence);
+	dma_fence_free(&pvr_sw_fence->base);
 }
 
 static const struct dma_fence_ops pvr_sw_fence_ops = {

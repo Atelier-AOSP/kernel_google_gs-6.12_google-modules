@@ -78,7 +78,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "rgxtimecorr.h"
 #include "rgx_options.h"
 #include "rgxinit.h"
-#include "rgxlayer_impl.h"
+#include "rgxhal_driver.h"
 #include "devicemem_history_server.h"
 
 #define DD_SUMMARY_INDENT  ""
@@ -1897,9 +1897,12 @@ void RGXDumpMMURegisters(DUMPDEBUG_PRINTF_FUNC *pfnDumpDebugPrintf,
 	DDLOG32(BIF_TEXAS0_OUTSTANDING_READ);
 	DDLOG32(BIF_TEXAS1_OUTSTANDING_READ);
 #endif
+#define RGX_CR_GPU_CFI_STATUS                             (0x2818U)
+	DDLOG32(GPU_CFI_STATUS);
 	DDLOG32(FBCDC_IDLE);
 	DDLOG32(FBCDC_STATUS);
 	DDLOG32(FBCDC_SIGNATURE_STATUS);
+	DDLOG32(ACE_STATUS);
 
 #if !defined(RGX_FEATURE_ERYX_TOP_INFRASTRUCTURE)
 	if (RGX_IS_FEATURE_VALUE_SUPPORTED(psDevInfo, POWER_ISLAND_VERSION) &&

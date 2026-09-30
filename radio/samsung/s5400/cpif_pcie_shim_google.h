@@ -9,8 +9,12 @@
 #ifndef __CPIF_PCIE_SHIM_GOOGLE__
 #define __CPIF_PCIE_SHIM_GOOGLE__
 
+#include <linux/interrupt.h>
+#include <linux/irqflags.h>
 #include <linux/pcie_google_if.h>
+#include <linux/preempt.h>
 #include "modem_prj.h"
+#include "modem_v1.h"
 
 enum pcie_event {
 	PCIE_EVENT_INVALID = 0,
@@ -60,7 +64,20 @@ int cpif_iommu_map(unsigned long iova, phys_addr_t paddr, size_t size,
 size_t cpif_iommu_unmap(unsigned long iova, size_t size, struct modem_ctl *mc);
 #endif
 
-#define pcie_register_dump(ch) google_pcie_dump_debug(ch)
+static inline void pcie_register_dump(int ch)
+{
+	/*
+	 * TODO: b/513132900 - Temporary mitigation to prevent sleep in atomic context.
+	 * This check does not catch all theoretical atomic contexts (e.g., plain spinlocks),
+	 * but all current callers are safe as existing atomic paths use spin_lock_irqsave().
+	 * To be replaced by proper workqueue deferral in the future.
+	 */
+	if (in_interrupt() || irqs_disabled()) {
+		mif_err_limited("Bypass PCIe coredump in interrupt/irq_disabled context\n");
+		return;
+	}
+	google_pcie_dump_debug(ch);
+}
 #define pcie_dump_all_status(ch) pcie_unimplemented_return_void("pcie_dump_all_status")
 #define pcie_print_rc_msi_register(ch) pcie_unimplemented_return_void("pcie_print_rc_msi_register")
 #define pcie_set_outbound_atu(ch, target_addr, offset, size) \

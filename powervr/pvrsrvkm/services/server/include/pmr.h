@@ -87,6 +87,11 @@ typedef IMG_UINT64 PMR_SIZE_T;
 typedef IMG_UINT32 PMR_LOG2ALIGN_T;
 typedef IMG_UINT64 PMR_PASSWORD_T;
 
+#define IS_PMR_READABLE(ui64PMRFlags)  (PVRSRV_CHECK_CPU_READABLE(ui64PMRFlags) || \
+                                        PVRSRV_CHECK_GPU_READABLE(ui64PMRFlags))
+#define IS_PMR_WRITEABLE(ui64PMRFlags) (PVRSRV_CHECK_CPU_WRITEABLE(ui64PMRFlags) || \
+                                        PVRSRV_CHECK_GPU_WRITEABLE(ui64PMRFlags))
+
 struct _PMR_MAPPING_TABLE_
 {
 	PMR_SIZE_T uiChunkSize;            /*!< Size of a "chunk" */
@@ -633,6 +638,15 @@ PMRRemapGPUPMR(PMR *psPMR, IMG_UINT32 ui32LogicalPgOffset);
 IMG_BOOL
 PMR_IsGpuMultiMapped(PMR *psPMR);
 
+/*
+ * PMR_GetGpuMapCount()
+ *
+ * Must be protected by PMR lock.
+ *
+ */
+IMG_INT32
+PMR_GetGpuMapCount(PMR *psPMR);
+
 PPVRSRV_DEVICE_NODE
 PMR_DeviceNode(const PMR *psPMR);
 
@@ -802,6 +816,42 @@ void
 PMRMarkForDeferFree(PMR *psPMR);
 
 /*
+ * PMRGetZombieStats
+ *
+ * Get Zombie PMR statistics.
+ *
+ * - puiPMRZombieCountInQueue:   number of PMRs currently in the zombie queue
+ *                               but not yet scheduled for cleanup
+ * - puiPMRZombieCountInCleanup: number of PMRs currently queued for processing
+ *                               in the CleanupThread
+ */
+void
+PMRGetZombieStats(PPVRSRV_DEVICE_NODE psDevNode,
+                  IMG_UINT32 *puiPMRZombieCountInQueue,
+                  IMG_UINT32 *puiPMRZombieCountInCleanup);
+
+/*
+ * PMRQueueZombiesForCleanupAndInvalidateMMUCaches
+ *
+ * Defers cleanup of all zombie PMRs to the CleanupThread.
+ *
+ * Will also attempt to invalidate MMU caches in attempt to encourage
+ * zombies in defer cleanup queue to free.
+ *
+ * bZombiesQueued - Output parameter set IMG_TRUE if Zombies were
+ * successfully queued into the defer free thread, IMG_FALSE otherwise.
+ *
+ * Returns:
+ * PVRSRV_ERROR_RETRY - Retry required from flush attempt.
+ * PVRSRV_ERROR_TIMEOUT - Flush attempt wait timed out.
+ * PVRSRV_OK - Queued zombies and flushed or no zombies to queue.
+ *
+ */
+PVRSRV_ERROR
+PMRQueueZombiesForCleanupAndInvalidateMMUCaches(PPVRSRV_DEVICE_NODE psDevNode,
+                                                IMG_BOOL *bZombiesQueued);
+
+/*
  * PMRQueueZombiesForCleanup
  *
  * Defers cleanup of all zombie PMRs to the CleanupThread.
@@ -812,40 +862,79 @@ PMRMarkForDeferFree(PMR *psPMR);
 IMG_BOOL
 PMRQueueZombiesForCleanup(PPVRSRV_DEVICE_NODE psDevNode);
 
+/*
+ * PMR_SetExclusiveUse()
+ *
+ * Sets the exclusive use flag for the PMR. Flag is used to signal that the PMR
+ * is used by another bridge resource (such as freelist) and shouldn't be used
+ * by another instance of such object.
+ * 
+ * Must be protected by PMR lock.
+ *
+ */
 IMG_BOOL
 PMR_SetExclusiveUse(PMR *psPMR, IMG_BOOL bFlag);
 
 /*
+ * PMR_IsExclusiveUse()
+ *
+ * Checks the exclusive use flag for the PMR.
+ * Must be protected by PMR lock.
  * PMR_ChangeSparseMemUnlocked()
  *
- * See note above about Lock/Unlock semantics.
- *
- * This function alters the memory map of the given PMR in device space by
- * adding/deleting the pages as requested. PMR lock must be taken
- * before calling this function.
- *
  */
-PVRSRV_ERROR PMR_ChangeSparseMemUnlocked(PMR *psPMR,
-                                 IMG_UINT32 ui32AllocPageCount,
-                                 IMG_UINT32 *pai32AllocIndices,
-                                 IMG_UINT32 ui32FreePageCount,
-                                 IMG_UINT32 *pai32FreeIndices,
-                                 IMG_UINT32 uiSparseFlags);
+IMG_BOOL
+PMR_IsExclusiveUse(PMR *psPMR);
+
 /*
- * PMR_ChangeSparseMem()
+ * PMR_GrowSparseMemUnlocked()
  *
  * See note above about Lock/Unlock semantics.
  *
  * This function alters the memory map of the given PMR in device space by
- *  adding/deleting the pages as requested.
- *
+ * adding the pages as requested. PMR lock must be taken before calling
+ * this function.
  */
-PVRSRV_ERROR PMR_ChangeSparseMem(PMR *psPMR,
-                                 IMG_UINT32 ui32AllocPageCount,
-                                 IMG_UINT32 *pai32AllocIndices,
+PVRSRV_ERROR PMR_GrowSparseMemUnlocked(PMR *psPMR,
+                                       IMG_UINT32 ui32AllocPageCount,
+                                       IMG_UINT32 *pai32AllocIndices);
+
+/*
+ * PMR_ShrinkSparseMemUnlocked()
+ *
+ * See note above about Lock/Unlock semantics.
+ *
+ * This function alters the memory map of the given PMR in device space by
+ * deleting the pages as requested. PMR lock must be taken before calling
+ * this function.
+ */
+PVRSRV_ERROR PMR_ShrinkSparseMemUnlocked(PMR *psPMR,
+                                         IMG_UINT32 ui32FreePageCount,
+                                         IMG_UINT32 *pai32FreeIndices);
+
+/*
+ * PMR_GrowSparseMem()
+ *
+ * See note above about Lock/Unlock semantics.
+ *
+ * This function alters the memory map of the given PMR in device space by
+ * adding the pages as requested.
+ */
+PVRSRV_ERROR PMR_GrowSparseMem(PMR *psPMR,
+                               IMG_UINT32 ui32AllocPageCount,
+                               IMG_UINT32 *pai32AllocIndices);
+
+/*
+ * PMR_ShrinkSparseMem()
+ *
+ * See note above about Lock/Unlock semantics.
+ *
+ * This function alters the memory map of the given PMR in device space by
+ * deleting the pages as requested.
+ */
+PVRSRV_ERROR PMR_ShrinkSparseMem(PMR *psPMR,
                                  IMG_UINT32 ui32FreePageCount,
-                                 IMG_UINT32 *pai32FreeIndices,
-                                 IMG_UINT32	uiSparseFlags);
+                                 IMG_UINT32 *pai32FreeIndices);
 
 #if defined(PDUMP)
 

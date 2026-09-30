@@ -246,11 +246,11 @@ dhd_dbg_ring_push(dhd_dbg_ring_t *ring, dhd_dbg_ring_entry_t *hdr, void *data)
 	}
 
 #if defined(__linux__)
-	/* Prevents the case of accessing the ring buffer in the HardIRQ context.
-	 * If an interrupt arise after holding ring lock, It could try the same lock.
-	 * This is to use the ring lock as spin_lock_bh instead of spin_lock_irqsave.
+	/*
+	 * Do not lock the ring buffer if interrupts are disabled because
+	 * unlocking the debug ring lock enables interrupts.
 	 */
-	if (in_irq()) {
+	if (in_irq() || irqs_disabled()) {
 		return BCME_BUSY;
 	}
 #endif /* defined(__linux__) */
@@ -271,7 +271,7 @@ dhd_dbg_ring_push(dhd_dbg_ring_t *ring, dhd_dbg_ring_entry_t *hdr, void *data)
 
 	if (w_len > ring->ring_size) {
 		DHD_DBG_RING_UNLOCK(ring->lock, flags);
-		DHD_ERROR(("%s: RING%d[%s] w_len=%u, ring_size=%u,"
+		DHD_DBGIF(("%s: RING%d[%s] w_len=%u, ring_size=%u,"
 			" write size exceeds ring size !\n",
 			__FUNCTION__, ring->id, ring->name, w_len, ring->ring_size));
 		return BCME_ERROR;
@@ -347,11 +347,11 @@ dhd_dbg_ring_push(dhd_dbg_ring_t *ring, dhd_dbg_ring_entry_t *hdr, void *data)
 
 	/* check before writing to the ring */
 	if (ring->wp + w_len >= ring->ring_size) {
+		DHD_DBG_RING_UNLOCK(ring->lock, flags);
 		DHD_DBGIF(("%s: RING%d[%s] wp pointed out of ring boundary, "
 			"wp=%d, ring_size=%d, w_len=%u\n", __FUNCTION__, ring->id,
 			ring->name, ring->wp, ring->ring_size, w_len));
 		ASSERT(0);
-		DHD_DBG_RING_UNLOCK(ring->lock, flags);
 		return BCME_BUFTOOLONG;
 	}
 
@@ -359,7 +359,8 @@ dhd_dbg_ring_push(dhd_dbg_ring_t *ring, dhd_dbg_ring_entry_t *hdr, void *data)
 	/* header */
 	ret = memcpy_s(w_entry, avail_size, hdr, DBG_RING_ENTRY_SIZE);
 	if (ret) {
-		DHD_ERROR((" memcpy_s() error : %d, destsz: %d, n: %d\n",
+		DHD_DBG_RING_UNLOCK(ring->lock, flags);
+		DHD_DBGIF((" memcpy_s() error : %d, destsz: %d, n: %d\n",
 			ret, avail_size, (int)DBG_RING_ENTRY_SIZE));
 		return BCME_ERROR;
 	}
@@ -369,7 +370,8 @@ dhd_dbg_ring_push(dhd_dbg_ring_t *ring, dhd_dbg_ring_entry_t *hdr, void *data)
 	ret = memcpy_s((char *)w_entry + DBG_RING_ENTRY_SIZE,
 		avail_size, data, w_entry->len);
 	if (ret) {
-		DHD_ERROR((" memcpy_s() error : %d, destsz: %d, n: %d\n",
+		DHD_DBG_RING_UNLOCK(ring->lock, flags);
+		DHD_DBGIF((" memcpy_s() error : %d, destsz: %d, n: %d\n",
 			ret, avail_size, w_entry->len));
 		return BCME_ERROR;
 	}
@@ -539,6 +541,23 @@ dhd_dbg_ring_config(dhd_dbg_ring_t *ring, int log_level, uint32 threshold)
 	ring->log_level = log_level;
 	ring->threshold = MIN(threshold, DBGRING_FLUSH_THRESHOLD(ring));
 
+	DHD_DBG_RING_UNLOCK(ring->lock, flags);
+
+	return BCME_OK;
+}
+
+int
+dhd_dbg_ring_set_sched_pull(dhd_dbg_ring_t *ring, bool flag)
+{
+	unsigned long flags = 0;
+
+	if (!ring) {
+		DHD_ERROR(("ring addr is null\n"));
+		return BCME_BADADDR;
+	}
+
+	DHD_DBG_RING_LOCK(ring->lock, flags);
+	ring->sched_pull = flag;
 	DHD_DBG_RING_UNLOCK(ring->lock, flags);
 
 	return BCME_OK;

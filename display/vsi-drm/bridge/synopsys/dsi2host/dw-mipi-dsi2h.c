@@ -15,16 +15,21 @@
 #include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/of_device.h>
+#include <linux/of_platform.h>
 #include <linux/phy/phy.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
 #include <linux/seq_file.h>
+#include <linux/slab.h>
 
 #include <video/mipi_display.h>
 #include <video/videomode.h>
 
+/* internal */
 #include <drm/bridge/dw_mipi_dsi2h.h>
 #include <drm/phy/dw_mipi_cdphy_op.h>
+#include <drm/sscd/gs_sscd_dpu.h>
+/* kernel common */
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_bridge.h>
@@ -38,9 +43,12 @@
 #include <gs_drm/gs_drm_connector.h>
 #include <gs_drm/gs_fault_event.h>
 #include <gs_drm/gs_reg_dump.h>
+#include <gs_drm/gs_sscd.h>
 #include <trace/dpu_trace.h>
 
 #include "dw-mipi-dsi2h.h"
+#include "dw-mipi-dsi2h-sscd.h"
+#include "dw-mipi-dsi2h-regmap-limits.h"
 #include "gs_panel/dcs_helper.h"
 
 #define DSI2H_AUTOSUPEND_DELAY_MS 20
@@ -50,7 +58,8 @@
  */
 #define DSI2H_ULPS_DWORK_MS 10
 
-#define VERSION_01 0x100
+#define VERSION_01_00 0x100
+#define VERSION_01_10 0x110
 #define CORE_ID 0x3130302A
 
 #define DW_PRI_TRIGGER_REQUEST		1
@@ -61,7 +70,17 @@
 #define DW_PRI_BTA_REQUEST		6
 #define DW_PRI_TRIGGERS_READ		7
 
-#define DW_DSI2H_CRI_DATA_AVAIL_INTERVAL_US 500
+#define DW_DSI2H_CRI_BUSY_INTERVAL_US 50
+#define DW_DSI2H_CRI_BUSY_TIMEOUT_US 25000
+#define DW_DSI2H_PRI_BUSY_INTERVAL_US 50
+#define DW_DSI2H_PRI_BUSY_TIMEOUT_US 25000
+#define DW_DSI2H_PRI_RECEIVE_INTERVAL_US 50
+#define DW_DSI2H_PRI_RECEIVE_TIMEOUT_US 1000
+#define DW_DSI2H_REQUESTED_MODE_INTERVAL_US 50
+#define DW_DSI2H_REQUESTED_MODE_TIMEOUT_US 1000
+#define DW_DSI2H_AUTO_CALC_INTERVAL_US 50
+#define DW_DSI2H_AUTO_CALC_TIMEOUT_US (500 * 1000)
+#define DW_DSI2H_CRI_DATA_AVAIL_INTERVAL_US 50
 #define DW_DSI2H_CRI_DATA_AVAIL_TIMEOUT_US 50000
 #define DW_DSI2H_CORE_STATUS_INTERVAL_US 500
 #define DW_DSI2H_CORE_STATUS_TIMEOUT_US 25000
@@ -398,41 +417,62 @@ static inline struct dw_mipi_dsi2h *bridge_to_dsi(struct drm_bridge *bridge)
  *
  * Return: 0 if the core becomes idle within the timeout, or the CORE_STATUS register content.
  */
-static int dw_dsi2h_wait_core_idle(struct dw_mipi_dsi2h *dsi2h)
+static u32 dw_dsi2h_wait_core_idle(struct dw_mipi_dsi2h *dsi2h)
 {
 	u32 val = 0;
 
+	DPU_ATRACE_BEGIN("Polling Core Busy");
 	regmap_read_poll_timeout(dsi2h->regs, DW_DSI2H_CORE_STATUS, val, !val,
 				 DW_DSI2H_CORE_STATUS_INTERVAL_US, DW_DSI2H_CORE_STATUS_TIMEOUT_US);
+	DPU_ATRACE_END("Polling Core Busy");
 
 	return val;
 }
 
 /* PRI functions */
-static int dw_dsi2h_wait_pri_not_busy(struct dw_mipi_dsi2h *dsi2h)
+
+/**
+ * dw_dsi2h_wait_pri_not_busy() - Wait for the DSI2H PRI to be not busy.
+ * @dsi2h: The DSI2H device structure.
+ *
+ * This function polls the DW_DSI2H_CORE_STATUS register until the PRI_BUSY
+ * status bit is clear, indicating that the PRI is not busy and ready for
+ * transactions. If the PRI remains busy after timeout, it increments the
+ * ST_PRI_BUSY statistic.
+ *
+ * Return: 0 if the PRI becomes not busy within the timeout, or the CORE_STATUS register content.
+ */
+static u32 dw_dsi2h_wait_pri_not_busy(struct dw_mipi_dsi2h *dsi2h)
 {
 	u32 val = 0;
-	u32 is_busy;
 
-	regmap_read_poll_timeout(dsi2h->regs, DW_DSI2H_CORE_STATUS, val,
-				 !(val & PRI_BUSY), 50, 25000);
-	is_busy = val & PRI_BUSY;
-	if (unlikely(is_busy && dsi2h->stat_data))
-		dsi2h->stat_data[ST_PRI_BUSY]++;
+	DPU_ATRACE_BEGIN("Polling PRI Busy");
+	regmap_read_poll_timeout(dsi2h->regs, DW_DSI2H_CORE_STATUS, val, !(val & PRI_BUSY),
+				 DW_DSI2H_PRI_BUSY_INTERVAL_US, DW_DSI2H_PRI_BUSY_TIMEOUT_US);
+	DPU_ATRACE_END("Polling PRI Busy");
 
-	return is_busy;
+	if (unlikely(val & PRI_BUSY)) {
+		if (dsi2h->stat_data)
+			dsi2h->stat_data[ST_PRI_BUSY]++;
+		return val;
+	}
+
+	return 0;
 }
 
 #if IS_ENABLED(CONFIG_DEBUG_FS)
 static int dw_dsi2h_pri_trigger_request(struct dw_mipi_dsi2h *dsi2h, u8 request)
 {
+	u32 core_status;
+
 	if (request != PHY_TX_TRIGGER_0 && request != PHY_TX_TRIGGER_1 &&
 	    request != PHY_TX_TRIGGER_2 && request != PHY_TX_TRIGGER_3)
 		return -EINVAL;
 
 	/* Step 1 - PRI busy ? */
-	if (dw_dsi2h_wait_pri_not_busy(dsi2h)) {
-		dev_err(dsi2h->dev, "PRI Busy!\n");
+	core_status = dw_dsi2h_wait_pri_not_busy(dsi2h);
+	if (unlikely(core_status)) {
+		dev_err(dsi2h->dev, "PRI Busy! status = %x\n", core_status);
 		return -EBUSY;
 	}
 
@@ -440,8 +480,11 @@ static int dw_dsi2h_pri_trigger_request(struct dw_mipi_dsi2h *dsi2h, u8 request)
 	dw_dsi2h_write_reg(dsi2h->regs, DW_DSI2H_PRI_TX_CMD, request);
 
 	/* Step 3 - Request was completed ? */
-	if (dw_dsi2h_wait_pri_not_busy(dsi2h)) {
-		dev_err(dsi2h->dev, "PRI didn't leave busy state after sending request!\n");
+	core_status = dw_dsi2h_wait_pri_not_busy(dsi2h);
+	if (unlikely(core_status)) {
+		dev_err(dsi2h->dev,
+			"PRI didn't leave busy state after sending request! status = %x\n",
+			core_status);
 		return -EAGAIN;
 	}
 
@@ -451,12 +494,15 @@ static int dw_dsi2h_pri_trigger_request(struct dw_mipi_dsi2h *dsi2h, u8 request)
 static int dw_dsi2h_pri_calibration(struct dw_mipi_dsi2h *dsi2h,
 				    enum pri_cal_request type, u32 time)
 {
+	u32 core_status;
+
 	if (time > 0x3FFFF)
 		return -EINVAL;
 
 	/* Step 1 - PRI busy ? */
-	if (dw_dsi2h_wait_pri_not_busy(dsi2h)) {
-		dev_err(dsi2h->dev, "PRI Busy!\n");
+	core_status = dw_dsi2h_wait_pri_not_busy(dsi2h);
+	if (unlikely(core_status)) {
+		dev_err(dsi2h->dev, "PRI Busy! status = %x\n", core_status);
 		return -EBUSY;
 	}
 
@@ -470,8 +516,11 @@ static int dw_dsi2h_pri_calibration(struct dw_mipi_dsi2h *dsi2h,
 		dw_dsi2h_write_reg(dsi2h->regs, DW_DSI2H_PRI_TX_CMD, PHY_ALTERNATECAL);
 
 	/* Step 4 - Request was completed ? */
-	if (dw_dsi2h_wait_pri_not_busy(dsi2h)) {
-		dev_err(dsi2h->dev, "PRI didn't leave busy state after sending request!\n");
+	core_status = dw_dsi2h_wait_pri_not_busy(dsi2h);
+	if (unlikely(core_status)) {
+		dev_err(dsi2h->dev,
+			"PRI didn't leave busy state after sending request! status = %x\n",
+			core_status);
 		return -EAGAIN;
 	}
 
@@ -483,6 +532,7 @@ static __maybe_unused int dw_dsi2h_pri_ulps_entry_request(struct dw_mipi_dsi2h *
 							  u8 clk, u8 mode)
 {
 	u32 val = 0;
+	u32 core_status;
 
 	if (clk != 0 && clk != 1)
 		return -EINVAL;
@@ -492,9 +542,9 @@ static __maybe_unused int dw_dsi2h_pri_ulps_entry_request(struct dw_mipi_dsi2h *
 
 	DPU_ATRACE_BEGIN("%s +", __func__);
 	/* Step 1 - PRI busy ? */
-	if (dw_dsi2h_wait_pri_not_busy(dsi2h)) {
-		dev_err(dsi2h->dev, "PRI Busy!\n");
-		DPU_ATRACE_INSTANT("PRI Busy");
+	core_status = dw_dsi2h_wait_pri_not_busy(dsi2h);
+	if (unlikely(core_status)) {
+		dev_err(dsi2h->dev, "PRI Busy! status = %x\n", core_status);
 		DPU_ATRACE_END("%s +", __func__);
 		return -EBUSY;
 	}
@@ -507,9 +557,11 @@ static __maybe_unused int dw_dsi2h_pri_ulps_entry_request(struct dw_mipi_dsi2h *
 	dw_dsi2h_write_reg(dsi2h->regs, DW_DSI2H_PRI_TX_CMD, PHY_ULPS_ENTRY);
 
 	/* Step 4 - Request was completed ? */
-	if (dw_dsi2h_wait_pri_not_busy(dsi2h)) {
-		dev_err(dsi2h->dev, "PRI didn't leave busy state after sending request!\n");
-		DPU_ATRACE_INSTANT("PRI didn't leave busy state after sending request");
+	core_status = dw_dsi2h_wait_pri_not_busy(dsi2h);
+	if (unlikely(core_status)) {
+		dev_err(dsi2h->dev,
+			"PRI didn't leave busy state after sending request! status = %x\n",
+			core_status);
 		DPU_ATRACE_END("%s +", __func__);
 		return -EAGAIN;
 	}
@@ -525,13 +577,14 @@ static __maybe_unused int dw_dsi2h_pri_ulps_entry_request(struct dw_mipi_dsi2h *
 static __maybe_unused int dw_dsi2h_pri_ulps_exit_request(struct dw_mipi_dsi2h *dsi2h, u16 wakeup)
 {
 	u32 val = 0;
+	u32 core_status;
 	/* To the minimum 1ms specified by the spec */
 
 	DPU_ATRACE_BEGIN("%s +", __func__);
 	/* Step 1 - PRI busy ? */
-	if (dw_dsi2h_wait_pri_not_busy(dsi2h)) {
-		dev_err(dsi2h->dev, "PRI Busy!\n");
-		DPU_ATRACE_INSTANT("PRI Busy");
+	core_status = dw_dsi2h_wait_pri_not_busy(dsi2h);
+	if (unlikely(core_status)) {
+		dev_err(dsi2h->dev, "PRI Busy! status = %x\n", core_status);
 		DPU_ATRACE_END("%s +", __func__);
 		return -EBUSY;
 	}
@@ -543,9 +596,11 @@ static __maybe_unused int dw_dsi2h_pri_ulps_exit_request(struct dw_mipi_dsi2h *d
 	dw_dsi2h_write_reg(dsi2h->regs, DW_DSI2H_PRI_TX_CMD, PHY_ULPS_EXIT);
 
 	/* Step 4 - Request was completed ? */
-	if (dw_dsi2h_wait_pri_not_busy(dsi2h)) {
-		dev_err(dsi2h->dev, "PRI didn't leave busy state after sending request!\n");
-		DPU_ATRACE_INSTANT("PRI didn't leave busy state after sending request");
+	core_status = dw_dsi2h_wait_pri_not_busy(dsi2h);
+	if (unlikely(core_status)) {
+		dev_err(dsi2h->dev,
+			"PRI didn't leave busy state after sending request! status = %x\n",
+			core_status);
 		DPU_ATRACE_END("%s +", __func__);
 		return -EAGAIN;
 	}
@@ -561,13 +616,14 @@ static __maybe_unused int dw_dsi2h_pri_ulps_exit_request(struct dw_mipi_dsi2h *d
 static int dw_mipi_dsi2h_enter_ulps(struct dw_mipi_dsi2h *dsi2h)
 {
 	int ret;
+	u32 core_status;
 
 	lockdep_assert_held(&dsi2h->dsi2h_lock);
 
 	DPU_ATRACE_BEGIN("%s +", __func__);
-	if (dw_dsi2h_wait_pri_not_busy(dsi2h)) {
-		dev_err(dsi2h->dev, " %s: PRI Busy!\n", __func__);
-		DPU_ATRACE_INSTANT("PRI Busy");
+	core_status = dw_dsi2h_wait_pri_not_busy(dsi2h);
+	if (unlikely(core_status)) {
+		dev_err(dsi2h->dev, " %s: PRI Busy! status = %x\n", __func__, core_status);
 		DPU_ATRACE_END("%s +", __func__);
 		return -EBUSY;
 	}
@@ -610,13 +666,14 @@ static int dw_mipi_dsi2h_enter_ulps(struct dw_mipi_dsi2h *dsi2h)
 static int dw_mipi_dsi2h_exit_ulps(struct dw_mipi_dsi2h *dsi2h)
 {
 	int ret;
+	u32 core_status;
 
 	lockdep_assert_held(&dsi2h->dsi2h_lock);
 
 	DPU_ATRACE_BEGIN("%s +", __func__);
-	if (dw_dsi2h_wait_pri_not_busy(dsi2h)) {
-		dev_err(dsi2h->dev, "%s: PRI Busy!\n", __func__);
-		DPU_ATRACE_INSTANT("PRI Busy");
+	core_status = dw_dsi2h_wait_pri_not_busy(dsi2h);
+	if (unlikely(core_status)) {
+		dev_err(dsi2h->dev, "%s: PRI Busy! status = %x\n", __func__, core_status);
 		DPU_ATRACE_END("%s +", __func__);
 		return -EBUSY;
 	}
@@ -665,8 +722,10 @@ static int dw_dsi2h_pri_receive_triggers(struct dw_mipi_dsi2h *dsi2h)
 {
 	u32 val = 0;
 
-	regmap_read_poll_timeout(dsi2h->regs, DW_DSI2H_CORE_STATUS, val,
-				(val & PRI_RX_DATA_AVAIL), 100, 1000);
+	DPU_ATRACE_BEGIN("Polling PRI Receive");
+	regmap_read_poll_timeout(dsi2h->regs, DW_DSI2H_CORE_STATUS, val, (val & PRI_RX_DATA_AVAIL),
+				 DW_DSI2H_PRI_RECEIVE_INTERVAL_US, DW_DSI2H_PRI_RECEIVE_TIMEOUT_US);
+	DPU_ATRACE_END("Polling PRI Receive");
 
 	if (!(val & PRI_RX_DATA_AVAIL)) {
 		dev_err(dsi2h->dev, "PRI RX Data Available didn't assert!\n");
@@ -681,9 +740,12 @@ static int dw_dsi2h_pri_receive_triggers(struct dw_mipi_dsi2h *dsi2h)
 
 static int dw_dsi2h_pri_bta_request(struct dw_mipi_dsi2h *dsi2h)
 {
+	u32 core_status;
+
 	/* Step 1 - PRI busy ? */
-	if (dw_dsi2h_wait_pri_not_busy(dsi2h)) {
-		dev_err(dsi2h->dev, "PRI Busy!\n");
+	core_status = dw_dsi2h_wait_pri_not_busy(dsi2h);
+	if (unlikely(core_status)) {
+		dev_err(dsi2h->dev, "PRI Busy! status = %x\n", core_status);
 		return -EBUSY;
 	}
 
@@ -691,8 +753,11 @@ static int dw_dsi2h_pri_bta_request(struct dw_mipi_dsi2h *dsi2h)
 	dw_dsi2h_write_reg(dsi2h->regs, DW_DSI2H_PRI_TX_CMD, PHY_BTA);
 
 	/* Step 3 - Request was completed ? */
-	if (dw_dsi2h_wait_pri_not_busy(dsi2h)) {
-		dev_err(dsi2h->dev, "PRI didn't leave busy state after sending request!\n");
+	core_status = dw_dsi2h_wait_pri_not_busy(dsi2h);
+	if (unlikely(core_status)) {
+		dev_err(dsi2h->dev,
+			"PRI didn't leave busy state after sending request! status = %x\n",
+			core_status);
 		return -EAGAIN;
 	}
 
@@ -702,18 +767,34 @@ static int dw_dsi2h_pri_bta_request(struct dw_mipi_dsi2h *dsi2h)
 #endif /* CONFIG_DEBUG_FS */
 
 /* CRI functions */
-static int dw_dsi2h_wait_cri_not_busy(struct dw_mipi_dsi2h *dsi2h)
+
+/**
+ * dw_dsi2h_wait_cri_not_busy() - Wait for the DSI2H CRI to be not busy.
+ * @dsi2h: The DSI2H device structure.
+ *
+ * This function polls the DW_DSI2H_CORE_STATUS register until the CRI_BUSY
+ * status bit is clear, indicating that the CRI is not busy and ready for
+ * transactions. If the CRI remains busy after timeout, it increments the
+ * ST_CRI_BUSY statistic.
+ *
+ * Return: 0 if the CRI becomes not busy within the timeout, or the CORE_STATUS register content.
+ */
+static u32 dw_dsi2h_wait_cri_not_busy(struct dw_mipi_dsi2h *dsi2h)
 {
 	u32 val = 0;
-	u32 is_busy;
 
-	regmap_read_poll_timeout(dsi2h->regs, DW_DSI2H_CORE_STATUS, val,
-				 !(val & CRI_BUSY), 400, 25000);
-	is_busy = val & CRI_BUSY;
-	if (unlikely(is_busy && dsi2h->stat_data))
-		dsi2h->stat_data[ST_CRI_BUSY]++;
+	DPU_ATRACE_BEGIN("Polling CRI Busy");
+	regmap_read_poll_timeout(dsi2h->regs, DW_DSI2H_CORE_STATUS, val, !(val & CRI_BUSY),
+				 DW_DSI2H_CRI_BUSY_INTERVAL_US, DW_DSI2H_CRI_BUSY_TIMEOUT_US);
+	DPU_ATRACE_END("Polling CRI Busy");
 
-	return is_busy;
+	if (unlikely(val & CRI_BUSY)) {
+		if (dsi2h->stat_data)
+			dsi2h->stat_data[ST_CRI_BUSY]++;
+		return val;
+	}
+
+	return 0;
 }
 
 /**
@@ -731,12 +812,14 @@ static int dw_dsi2h_cri_rd_data_avail(struct dw_mipi_dsi2h *dsi2h)
 	int ret;
 	u32 val = 0;
 
+	DPU_ATRACE_BEGIN("Polling CRI read data");
 	ret = regmap_read_poll_timeout(dsi2h->regs, DW_DSI2H_CORE_STATUS, val,
 				       (val & CRI_RD_DATA_AVAIL),
 				       DW_DSI2H_CRI_DATA_AVAIL_INTERVAL_US,
 				       DW_DSI2H_CRI_DATA_AVAIL_TIMEOUT_US);
 	if (unlikely(ret))
-		dev_err(dsi2h->dev, "Polling CRI read data failed: %d\n", ret);
+		dev_err(dsi2h->dev, "Polling CRI read data failed %d, status = %x\n", ret, val);
+	DPU_ATRACE_END("Polling CRI read data");
 
 	return val & CRI_RD_DATA_AVAIL;
 }
@@ -873,14 +956,16 @@ static int dw_mipi_dsi2h_host_packet_stack_enable(struct dw_mipi_dsi2h *dsi2h)
 static int dw_mipi_dsi2h_host_packet_stack_flush(struct dw_mipi_dsi2h *dsi2h)
 {
 	u32 flush_packet_stack_flags = 0;
+	u32 core_status;
 
 	dw_dsi2h_write_reg(dsi2h->regs, DW_DSI2H_CRI_TX_CTRL, flush_packet_stack_flags);
 	dsi2h->packet_stack_mode = false;
 	dsi2h->mipi_fifo_pld_used = 0;
 	dsi2h->mipi_fifo_hdr_used = 0;
 
-	if (dw_dsi2h_wait_cri_not_busy(dsi2h)) {
-		dev_err(dsi2h->dev, "CRI Busy!\n");
+	core_status = dw_dsi2h_wait_cri_not_busy(dsi2h);
+	if (unlikely(core_status)) {
+		dev_err(dsi2h->dev, "CRI Busy! status = %x\n", core_status);
 		return -EBUSY;
 	}
 
@@ -991,7 +1076,7 @@ static void dw_dsi2h_delay_ulps_handler(struct kthread_work *work)
 	if (ret == 0) {	/* dsi2h device not in active state */
 		return;
 	} else if (unlikely(ret < 0)) {
-		dev_err(dsi2h->dev, "%s: failed to runtime resume get\n", __func__);
+		dev_err(dsi2h->dev, "%s: failed to runtime resume get, ret = %d\n", __func__, ret);
 		return;
 	}
 
@@ -1009,7 +1094,8 @@ exit:
 	pm_runtime_mark_last_busy(dsi2h->dev);
 	ret = pm_runtime_put_autosuspend(dsi2h->dev);
 	if (ret < 0)
-		dev_WARN(dsi2h->dev, "%s: failed to runtime put autosuspend %d\n", __func__, ret);
+		dev_WARN(dsi2h->dev, "%s: failed to runtime put autosuspend, ret = %d\n", __func__,
+			 ret);
 }
 
 static int _dw_mipi_dsi2h_host_transfer(struct dw_mipi_dsi2h *dsi2h, const struct mipi_dsi_msg *msg)
@@ -1017,9 +1103,14 @@ static int _dw_mipi_dsi2h_host_transfer(struct dw_mipi_dsi2h *dsi2h, const struc
 	ssize_t num_bytes_transferred = 0;
 	int ret;
 
-	if (!dsi2h->packet_stack_mode && dw_dsi2h_wait_cri_not_busy(dsi2h)) {
-		dev_err(dsi2h->dev, "CRI Busy! %d\n", __LINE__);
-		return -EBUSY;
+	if (!dsi2h->packet_stack_mode) {
+		u32 core_status;
+
+		core_status = dw_dsi2h_wait_cri_not_busy(dsi2h);
+		if (unlikely(core_status)) {
+			dev_err(dsi2h->dev, "CRI Busy! status = %x, %d\n", core_status, __LINE__);
+			return -EBUSY;
+		}
 	}
 
 	if (!dsi2h->packet_stack_mode && (msg->flags & GS_DSI_MSG_QUEUE))
@@ -1096,6 +1187,17 @@ static ssize_t dw_mipi_dsi2h_host_transfer(struct mipi_dsi_host *host,
 	if (ret < 0)
 		dev_err(dsi2h->dev, "DSI message transfer failed: %d\n", ret);
 
+	if (msg->rx_len > 0 && dsi2h->suppress_dsi_errors) {
+		unsigned long irq_flags;
+
+		spin_lock_irqsave(&dsi2h->spinlock_dsi, irq_flags);
+		if (dsi2h->suppress_dsi_errors) {
+			dev_dbg(dsi2h->dev,
+				"Terminated DSI error suppression window after first read\n");
+			dsi2h->suppress_dsi_errors = false;
+		}
+		spin_unlock_irqrestore(&dsi2h->spinlock_dsi, irq_flags);
+	}
 	if (dsi2h_pre_state == DSI2H_STATE_ULPS || dsi2h_pre_state == DSI2H_STATE_PENDING_ULPS ||
 	    dsi2h_pre_state == DSI2H_STATE_SUSPEND) {
 		dsi2h->state = DSI2H_STATE_PENDING_ULPS;
@@ -1105,8 +1207,7 @@ static ssize_t dw_mipi_dsi2h_host_transfer(struct mipi_dsi_host *host,
 
 EXIT:
 	pm_runtime_mark_last_busy(dsi2h->dev);
-	if (pm_runtime_put_autosuspend(dsi2h->dev) < 0)
-		dev_WARN(dsi2h->dev, "failed to runtime put %d\n", ret);
+	pm_runtime_put_autosuspend(dsi2h->dev);
 	mutex_unlock(&dsi2h->dsi2h_lock);
 
 	return ret;
@@ -1226,19 +1327,24 @@ static int dw_dsi2h_start_tear_effect(struct dw_mipi_dsi2h *dsi2h, u32 sw_type, 
 static int dw_dsi2h_finish_tear_effect(struct dw_mipi_dsi2h *dsi2h)
 {
 	u32 reg;
+	u32 core_status;
 
 	/* Check if auto bta is enabled, if not, do it manually*/
 	if (dw_dsi2h_read_field(dsi2h->field_auto_tear_bta_disable)) {
 		/* Automatic tear effect BTA disabled, lets trigger it manually */
-		if (dw_dsi2h_wait_pri_not_busy(dsi2h)) {
-			dev_err(dsi2h->dev, "PRI Busy!\n");
+		core_status = dw_dsi2h_wait_pri_not_busy(dsi2h);
+		if (unlikely(core_status)) {
+			dev_err(dsi2h->dev, "PRI Busy! status = %x\n", core_status);
 			return -EBUSY;
 		}
 
 		dw_dsi2h_write_reg(dsi2h->regs, DW_DSI2H_PRI_TX_CMD, PHY_BTA);
 
-		if (dw_dsi2h_wait_pri_not_busy(dsi2h)) {
-			dev_err(dsi2h->dev, "PRI didn't leave busy state after sending request!\n");
+		core_status = dw_dsi2h_wait_pri_not_busy(dsi2h);
+		if (unlikely(core_status)) {
+			dev_err(dsi2h->dev,
+				"PRI didn't leave busy state after sending request! status = %x\n",
+				core_status);
 			return -EAGAIN;
 		}
 	}
@@ -1353,6 +1459,8 @@ static void dw_dsi_config(struct dw_mipi_dsi2h *dsi2h)
 
 	/* Step 6 - Automatic Tear Effect Configuration */
 	dw_dsi2h_write_field(dsi2h->field_auto_tear_bta_disable, dsi2h->tear_effect);
+	if (dsi2h->hs_link_enable)
+		dw_dsi2h_write_reg(dsi2h->regs, DW_DSI2H_DSI_DS_TX_CFG, 1);
 
 	/* Step 7 - IPI Hibernate Configuration */
 	dw_dsi2h_write_field(dsi2h->field_hib_type, dsi2h->hib_type);
@@ -1584,6 +1692,33 @@ static void dw_irq_status(struct dw_mipi_dsi2h *dsi2h)
 	}
 }
 
+/**
+ * dw_dsi2h_suppress_errors_workaround() - Suppress DSI errors after handoff.
+ * @dsi2h: DSI host structure.
+ *
+ * Clears errors detected immediately following bootloader handoff;
+ * specifically, the first instance of Peripheral Timeout error and
+ * DSI Protocol Violation errors that occur during the first dcs read.
+ *
+ * Reference: b/501228404
+ */
+static void dw_dsi2h_suppress_errors_workaround(struct dw_mipi_dsi2h *dsi2h)
+{
+	if (unlikely(dsi2h->suppress_dsi_errors)) {
+		if (!(dsi2h->int_cntrs.cntr_int_err_ack_rpt_5 ||
+		      dsi2h->int_cntrs.cntr_int_err_ack_rpt_15))
+			return;
+
+		dev_warn(dsi2h->dev,
+			 "Suppressing errs (Peripheral Timeout:%llu DSI Protocol Violation:%llu)\n",
+			 dsi2h->int_cntrs.cntr_int_err_ack_rpt_5,
+			 dsi2h->int_cntrs.cntr_int_err_ack_rpt_15);
+		dsi2h->int_cntrs.cntr_int_err_ack_rpt_5 = 0;
+		dsi2h->int_cntrs.cntr_int_err_ack_rpt_15 = 0;
+
+		dsi2h->suppress_dsi_errors = false;
+	}
+}
 static void update_int_cntrs(struct dw_mipi_dsi2h *dsi2h, struct drm_connector_state *conn_state)
 {
 	unsigned long flags = 0;
@@ -1617,6 +1752,7 @@ static irqreturn_t dw_irq_callback(int irq, void *data)
 
 	spin_lock_irqsave(&dsi2h->spinlock_dsi, flags);
 	dw_irq_status(dsi2h);
+	dw_dsi2h_suppress_errors_workaround(dsi2h);
 	spin_unlock_irqrestore(&dsi2h->spinlock_dsi, flags);
 
 	return IRQ_HANDLED;
@@ -1640,11 +1776,12 @@ static int dw_opt_mode_select(struct dw_mipi_dsi2h *dsi2h,
 	u32 val = U32_MAX;
 
 	/* Step 1 - Mode Request */
-	dw_dsi2h_write_field(dsi2h->field_mode_ctrl, mode);
+	dw_dsi2h_write_reg(dsi2h->regs, DW_DSI2H_MODE_CTRL, mode);
 
 	/* Step 2 - Controller in requested mode? */
-	regmap_read_poll_timeout(dsi2h->regs, DW_DSI2H_MODE_STATUS, val,
-				(val == mode), 100, 1000);
+	regmap_read_poll_timeout(dsi2h->regs, DW_DSI2H_MODE_STATUS, val, (val == mode),
+				 DW_DSI2H_REQUESTED_MODE_INTERVAL_US,
+				 DW_DSI2H_REQUESTED_MODE_TIMEOUT_US);
 	if (val != mode)
 		return -EAGAIN;
 
@@ -1663,10 +1800,13 @@ static int dw_opt_mode_select(struct dw_mipi_dsi2h *dsi2h,
 		ktime_t end;
 		s64 time_auto_calc_us;
 
+		DPU_ATRACE_BEGIN("mode select auto calculate");
 		start = ktime_get();
-		regmap_read_poll_timeout(dsi2h->regs, DW_DSI2H_MODE_STATUS, val,
-				(val == IDLE_MODE), 100, 500 * 1000 /* 500ms covers emulator */);
+		regmap_read_poll_timeout(dsi2h->regs, DW_DSI2H_MODE_STATUS, val, (val == IDLE_MODE),
+					 DW_DSI2H_AUTO_CALC_INTERVAL_US,
+					 DW_DSI2H_AUTO_CALC_TIMEOUT_US /* 500ms covers emulator */);
 		end = ktime_get();
+		DPU_ATRACE_END("mode select auto calculate");
 		time_auto_calc_us = ktime_us_delta(end, start);
 
 		if (val != IDLE_MODE)
@@ -1871,12 +2011,13 @@ int dw_mipi_dsi2h_disable(struct dw_mipi_dsi2h *dsi2h)
 			dsi2h->pending_datarate);
 		dsi2h->datarate = dsi2h->pending_datarate;
 		dsi2h->pending_datarate = 0;
+		phy_set_speed(dsi2h->phy, dsi2h->datarate);
 	}
 
 	/* wait for the core to be idle */
 	ret = dw_dsi2h_wait_core_idle(dsi2h);
 	if (ret)
-		dev_err(dsi2h->dev, "DSI core not idle, %#x\n", ret);
+		dev_err(dsi2h->dev, "DSI core not idle, status = %x\n", ret);
 
 	phy_power_off(dsi2h->phy);
 	phy_exit(dsi2h->phy);
@@ -2196,7 +2337,8 @@ static void dw_mipi_dsi2h_bridge_atomic_enable(struct drm_bridge *bridge,
 	} else {
 		ret = pm_runtime_resume_and_get(dsi2h->dev);
 		if (unlikely(ret < 0)) {
-			dev_err(dsi2h->dev, "failed to runtime enable during atomic enable\n");
+			dev_err(dsi2h->dev,
+				"failed to runtime enable during atomic enable, ret = %d\n", ret);
 			return;
 		}
 	}
@@ -2256,13 +2398,21 @@ static void dw_mipi_dsi2h_bridge_atomic_enable(struct drm_bridge *bridge,
 		/* remove extra vote taken to keep runtime pm on during psr */
 		ret = pm_runtime_put(dsi2h->dev);
 		if (unlikely(ret < 0))
-			dev_err(dsi2h->dev, "failed to runtime disable out of psr\n");
+			dev_err(dsi2h->dev, "failed to runtime disable out of psr, ret = %d\n",
+				ret);
 
 		dsi2h->psr_rpm_on = false;
 	}
 
 	if (unlikely(dsi2h->state != DSI2H_STATE_HS_EN))
 		dev_WARN(dsi2h->dev, "incorrect state=%d after enable\n", dsi2h->state);
+
+	if (dsi2h->handoff_power_vote) {
+		dev_dbg(dsi2h->dev, "Enable done, releasing DSI handoff vote\n");
+		dsi2h->handoff_power_vote = false;
+		pm_runtime_put(dsi2h->dev);
+	}
+
 	mutex_unlock(&dsi2h->dsi2h_lock);
 }
 
@@ -2316,6 +2466,7 @@ static void dw_mipi_dsi2h_bridge_atomic_post_disable(struct drm_bridge *bridge,
 					dsi2h->pending_datarate);
 				dsi2h->datarate = dsi2h->pending_datarate;
 				dsi2h->pending_datarate = 0;
+				phy_set_speed(dsi2h->phy, dsi2h->datarate);
 			}
 			mutex_unlock(&dsi2h->dsi2h_lock);
 		} else {
@@ -2359,7 +2510,8 @@ static void dw_mipi_dsi2h_bridge_atomic_post_disable(struct drm_bridge *bridge,
 			ret = pm_runtime_put_sync(dsi2h->dev);
 			if (unlikely(ret < 0))
 				dev_err(dsi2h->dev,
-					"failed to runtime disable during atomic disable\n");
+					"failed to runtime disable during atomic disable, ret = %d\n",
+					ret);
 		}
 	}
 }
@@ -2481,6 +2633,7 @@ static int reg_dump_show(struct seq_file *s, void *data)
 	int ret, ret_dump;
 	struct dw_mipi_dsi2h *dw_dsi2h = s->private;
 	struct drm_printer p = drm_seq_file_printer(s);
+	char desc[5];
 
 	ret = pm_runtime_get_if_in_use(dw_dsi2h->dev);
 	if (ret < 0) {
@@ -2493,7 +2646,9 @@ static int reg_dump_show(struct seq_file *s, void *data)
 		return ret;
 	}
 
-	ret_dump = gs_reg_dump("DSI", dw_dsi2h->base, 0x0, dw_dsi2h->reg_size, &p);
+	scnprintf(desc, sizeof(desc), "DSI%u", dw_dsi2h->plat_data->mux_id);
+	ret_dump = gs_reg_dump_with_skips(desc, dw_dsi2h->base, dw_dsi2h->reg_dump_offset,
+					  dw_dsi2h->reg_dump_size, &p, dw_dsi2h->reg_table);
 
 	ret = pm_runtime_put_sync(dw_dsi2h->dev);
 	if (ret < 0) {
@@ -2530,8 +2685,35 @@ static const struct file_operations dsi_errors_fops = {
 	.write = dsi_errors_store,
 };
 
+static ssize_t coredump_trigger_store(struct file *file, const char __user *user_buf, size_t count,
+				      loff_t *ppos)
+{
+	struct dw_mipi_dsi2h *dsi2h = file->private_data;
+	bool trigger;
+	int ret;
+
+	ret = kstrtobool_from_user(user_buf, count, &trigger);
+	if (ret)
+		return ret;
+
+	if (trigger && dsi2h->coredump_funcs && dsi2h->coredump_funcs->trigger_coredump) {
+		dsi2h->coredump_funcs->trigger_coredump(dsi2h->bridge.dev, dsi2h->vdev,
+							"Manual core dump");
+	}
+
+	return count;
+}
+
+static const struct file_operations coredump_trigger_fops = {
+	.open = simple_open,
+	.write = coredump_trigger_store,
+};
+
 static int dw_mipi_dsi2h_debugfs_init(struct dw_mipi_dsi2h *dsi2h)
 {
+	dsi2h->reg_dump_offset = 0;
+	dsi2h->reg_dump_size = dsi2h->reg_size;
+
 	dsi2h->debugfs = debugfs_create_dir(dev_name(dsi2h->dev), NULL);
 	if (IS_ERR(dsi2h->debugfs))
 		return PTR_ERR(dsi2h->debugfs);
@@ -2539,9 +2721,13 @@ static int dw_mipi_dsi2h_debugfs_init(struct dw_mipi_dsi2h *dsi2h)
 	dw_create_debugfs_hwv_files(dsi2h);
 
 	debugfs_create_file("reg_dump", 0444, dsi2h->debugfs, dsi2h, &reg_dump_fops);
+	debugfs_create_x32("reg_dump_offset", 0644, dsi2h->debugfs, &dsi2h->reg_dump_offset);
+	debugfs_create_x32("reg_dump_size", 0644, dsi2h->debugfs, &dsi2h->reg_dump_size);
 	debugfs_create_bool("force_set_hs_clk", 0644, dsi2h->debugfs, &dsi2h->force_set_datarate);
 	debugfs_create_bool("disable_psr_ulps", 0644, dsi2h->debugfs, &dsi2h->disable_psr_ulps);
 	debugfs_create_file("dsi_errors", 0644, dsi2h->debugfs, dsi2h, &dsi_errors_fops);
+	debugfs_create_file("coredump_trigger", 0200, dsi2h->debugfs, dsi2h,
+			    &coredump_trigger_fops);
 
 	return 0;
 }
@@ -2579,7 +2765,8 @@ static int dw_mipi_dsi2h_regmap_fields_init(struct dw_mipi_dsi2h *dsi2h)
 	const struct dw_mipi_dsi2h_variant *variant;
 
 	switch (dsi2h->hw_version & 0xFFF) {
-	case VERSION_01:
+	case VERSION_01_00:
+	case VERSION_01_10:
 		variant = &dw_mipi_dsi2h_lca01_layout;
 		break;
 	default:
@@ -2877,18 +3064,24 @@ static ssize_t hs_clock_store(struct device *dev, struct device_attribute *attr,
 		dev_dbg(dsi2h->dev, "set the same datarate %u\n", datarate);
 		dsi2h->pending_datarate = 0;
 	} else if (!dsi2h->dynamic_hs_clk_en && dsi2h->state != DSI2H_STATE_SUSPEND) {
+		dev_dbg(dsi2h->dev, "dynamic_hs_clk_en=0, set pending_datarate %u\n", datarate);
 		dsi2h->pending_datarate = datarate;
 	} else if (dsi2h->state != DSI2H_STATE_HS_EN && dsi2h->state != DSI2H_STATE_SUSPEND) {
 		dev_dbg(dsi2h->dev, "not in HS state, set pending_datarate %u\n", datarate);
 		dsi2h->pending_datarate = datarate;
 		dsi2h->datarate_changed = true;
 	} else {
-		dev_dbg(dsi2h->dev, "datarate %u will be applied at next dsi2h_enable\n", datarate);
 		dsi2h->pending_datarate = 0;
-		/* This change will take effect at the next time dw_mipi_dsi2h_enable is called. */
 		dsi2h->datarate = datarate;
-		if (dsi2h->dynamic_hs_clk_en)
+		if (dsi2h->dynamic_hs_clk_en && dsi2h->state != DSI2H_STATE_SUSPEND) {
+			dev_dbg(dsi2h->dev,
+				"datarate %u will be applied at next exit ULPS\n", datarate);
 			dsi2h->datarate_changed = true;
+			phy_set_speed(dsi2h->phy, dsi2h->datarate);
+		} else {
+			dev_dbg(dsi2h->dev,
+				"datarate %u will be applied at next dsi2h_enable\n", datarate);
+		}
 	}
 
 	mutex_unlock(&dsi2h->dsi2h_lock);
@@ -2962,6 +3155,42 @@ static void dw_mipi_dsi2h_destroy_vdev(struct dw_mipi_dsi2h *dsi2h)
 	dsi2h->vdev = NULL;
 }
 
+/**
+ * _dsi_get_power_domain_node - Get the power domain device node for DSI
+ * @dev: Pointer to the DSI device structure
+ *
+ * Return: The power domain device_node if found, or NULL. The caller must call
+ * of_node_put() on the returned non-NULL pointer.
+ */
+static struct device_node *_dsi_get_power_domain_node(struct device *dev)
+{
+	if (!dev || !dev->of_node)
+		return NULL;
+
+	return of_parse_phandle(dev->of_node, "power-domains", 0);
+}
+
+static bool _dsi_has_power_during_handoff_reg(struct dw_mipi_dsi2h *dsi2h)
+{
+	u32 pwr_up = 0;
+
+	regmap_read(dsi2h->regs, DW_DSI2H_PWR_UP, &pwr_up);
+	return (pwr_up & 1) != 0;
+}
+
+static bool _dsi_has_power_during_handoff_dt(struct dw_mipi_dsi2h *dsi2h)
+{
+	struct device_node *pd_np = _dsi_get_power_domain_node(dsi2h->dev);
+	bool handoff = false;
+
+	if (pd_np) {
+		handoff = of_property_read_bool(pd_np, "google,boot-stay-on");
+		of_node_put(pd_np);
+	}
+
+	return handoff;
+}
+
 static struct dw_mipi_dsi2h *__dw_mipi_dsi2h_probe(struct platform_device *pdev,
 						   const struct dw_mipi_dsi2h_plat_data *pdata)
 {
@@ -2994,11 +3223,14 @@ static struct dw_mipi_dsi2h *__dw_mipi_dsi2h_probe(struct platform_device *pdev,
 	}
 
 	dw_dsi2h->reg_size = resource_size(mem);
+	dw_dsi2h->phys_addr = mem->start;
 	dw_dsi2h->base = devm_ioremap_resource(dev, mem);
 	if (IS_ERR(dw_dsi2h->base)) {
 		dev_err(dev, "Failed to map io resources: %ld\n", PTR_ERR(dw_dsi2h->base));
 		return ERR_CAST(dw_dsi2h->base);
 	}
+
+	dw_dsi2h->reg_table = &dw_dsi2h_dump_reg_table;
 
 	dw_dsi2h->regs = devm_regmap_init_mmio(dev, dw_dsi2h->base, &dw_mipi_dsi2h_regmap_cfg);
 	if (IS_ERR(dw_dsi2h->regs)) {
@@ -3018,6 +3250,7 @@ static struct dw_mipi_dsi2h *__dw_mipi_dsi2h_probe(struct platform_device *pdev,
 	dw_dsi2h->is_cphy = pdata->is_cphy;
 	dw_dsi2h->clk_type = pdata->clk_type;
 	dw_dsi2h->auto_calc_off = pdata->auto_calc_off;
+	dw_dsi2h->hs_link_enable = pdata->hs_link_enable;
 	dw_dsi2h->ppi_width = pdata->ppi_width;
 	dw_dsi2h->high_speed = pdata->high_speed;
 	dw_dsi2h->bta = pdata->bta;
@@ -3041,6 +3274,7 @@ static struct dw_mipi_dsi2h *__dw_mipi_dsi2h_probe(struct platform_device *pdev,
 	dw_dsi2h->mipi_fifo_hdr_used = 0;
 	dw_dsi2h->mipi_fifo_pld_used = 0;
 	dw_dsi2h->dynamic_hs_clk_en = pdata->dynamic_hs_clk_en;
+	dw_dsi2h->suppress_dsi_errors = true;
 
 	spin_lock_init(&dw_dsi2h->spinlock_dsi);
 	mutex_init(&dw_dsi2h->dsi2h_lock);
@@ -3134,6 +3368,29 @@ static struct dw_mipi_dsi2h *__dw_mipi_dsi2h_probe(struct platform_device *pdev,
 		goto end;
 	}
 
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret >= 0) {
+		bool reg_check = _dsi_has_power_during_handoff_reg(dw_dsi2h);
+		bool dt_check = _dsi_has_power_during_handoff_dt(dw_dsi2h);
+
+		dev_info(dev, "DSI power handoff from bootloader: dt=%d reg=%d\n", dt_check,
+			 reg_check);
+
+		if (reg_check != dt_check) {
+			dev_warn(dev, "Handoff check mismatch: reg=%d, dt=%d\n", reg_check,
+				 dt_check);
+		}
+
+		if (dt_check) {
+			dw_dsi2h->handoff_power_vote = true;
+			dev_dbg(dev, "Handoff detected, keeping power vote\n");
+		} else {
+			pm_runtime_put(dev);
+		}
+	} else {
+		dev_err(dev, "Failed to resume for handoff check: %d\n", ret);
+	}
+
 	dw_dsi2h->trace_pid = current->tgid;
 
 	return dw_dsi2h;
@@ -3160,15 +3417,25 @@ int dw_mipi_dsi2h_remove(void *handle)
 	dw_mipi_dsi2h_debugfs_remove(dsi2h);
 	dw_mipi_dsi2h_sysfs_remove(dsi2h);
 	dw_mipi_dsi2h_destroy_vdev(dsi2h);
+	if (dsi2h->handoff_power_vote) {
+		pm_runtime_put(dsi2h->dev);
+		dsi2h->handoff_power_vote = false;
+	}
 	kfree(dsi2h);
 
 	return 0;
 }
 EXPORT_SYMBOL_GPL(dw_mipi_dsi2h_remove);
 
-int dw_mipi_dsi2h_bind(void *handle, struct drm_encoder *encoder)
+int dw_mipi_dsi2h_bind(void *handle, struct drm_encoder *encoder, struct sscd_funcs *coredump_funcs)
 {
 	struct dw_mipi_dsi2h *dsi2h = handle;
+
+	if (coredump_funcs) {
+		coredump_funcs->sscd_payload_prepare = dsi_sscd_payload_prepare;
+		coredump_funcs->sscd_payload_destroy = dsi_sscd_payload_destroy;
+		dsi2h->coredump_funcs = coredump_funcs;
+	}
 
 	return drm_bridge_attach(encoder, &dsi2h->bridge, NULL, 0);
 }
@@ -3178,6 +3445,20 @@ void dw_mipi_dsi2h_unbind(void *handle)
 {
 }
 EXPORT_SYMBOL_GPL(dw_mipi_dsi2h_unbind);
+
+bool is_dw_mipi_dsi2h_bridge(struct drm_bridge *bridge)
+{
+	return bridge && bridge->funcs == &dw_mipi_dsi2h_bridge_funcs;
+}
+EXPORT_SYMBOL_GPL(is_dw_mipi_dsi2h_bridge);
+
+struct device *dw_mipi_dsi2h_get_device(struct drm_bridge *bridge)
+{
+	struct dw_mipi_dsi2h *dsi2h = bridge_to_dsi(bridge);
+
+	return dsi2h->vdev;
+}
+EXPORT_SYMBOL_GPL(dw_mipi_dsi2h_get_device);
 
 MODULE_DESCRIPTION("DW MIPI DSI2 Host Controller Driver");
 MODULE_LICENSE("GPL");

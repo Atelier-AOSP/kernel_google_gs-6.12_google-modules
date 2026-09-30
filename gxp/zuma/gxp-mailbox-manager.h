@@ -67,7 +67,7 @@ typedef int (*execute_cmd_t)(struct gxp_client *client,
 /*
  * Called when requests asynchronous commands. This callback will be called when
  * `GXP_MAILBOX_COMMAND_COMPAT` or `GXP_MAILBOX_COMMAND` ioctls are fired. The sequence number of
- * the command will be returned to the @cmd_seq. @eventfd will be signalled when the response
+ * the command will be returned to the @cmd_seq. @eventfd will be signaled when the response
  * arrives.
  *
  * Returns a non-zero value when error occurs while putting the command to the cmd_queue of

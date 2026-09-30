@@ -1435,9 +1435,19 @@ dhd_dump_txrx_stats(dhd_pub_t *dhdp, struct bcmstrbuf *strbuf)
 
 	/* TX/RX/Control Stats */
 	bcm_bprintf(strbuf, "TX packets: %llu\n", dhdp->art_counters.tx_packets);
+	bcm_bprintf(strbuf, "TX unicast data: %llu\n", dhdp->art_counters.tx_uc_data);
+	bcm_bprintf(strbuf, "TX multicast data: %llu\n", dhdp->art_counters.tx_mc_data);
+	bcm_bprintf(strbuf, "TX broadcast/group management: %llu\n",
+		dhdp->art_counters.tx_bcast_mgmt);
+	bcm_bprintf(strbuf, "TX unicast management: %llu\n", dhdp->art_counters.tx_uc_mgmt);
 	bcm_bprintf(strbuf, "TX errors: %llu\n", dhdp->art_counters.tx_errors);
 	bcm_bprintf(strbuf, "TX tot_txcpl: %llu\n", dhdp->art_counters.tot_txcpl);
 	bcm_bprintf(strbuf, "RX packets: %llu\n", dhdp->art_counters.rx_packets);
+	bcm_bprintf(strbuf, "RX unicast data: %llu\n", dhdp->art_counters.rx_uc_data);
+	bcm_bprintf(strbuf, "RX multicast data: %llu\n", dhdp->art_counters.rx_mc_data);
+	bcm_bprintf(strbuf, "RX broadcast/group management: %llu\n",
+		dhdp->art_counters.rx_bcast_mgmt);
+	bcm_bprintf(strbuf, "RX unicast management: %llu\n", dhdp->art_counters.rx_uc_mgmt);
 	bcm_bprintf(strbuf, "RX errors: %llu\n", dhdp->art_counters.rx_errors);
 	bcm_bprintf(strbuf, "Control packets: %llu\n", dhdp->art_counters.ctrl_packets);
 	bcm_bprintf(strbuf, "Control errors: %llu\n", dhdp->art_counters.ctrl_errors);
@@ -10453,6 +10463,14 @@ dhd_tput_test(dhd_pub_t *dhd, tput_test_t *tput_data)
 		err_exit = BCME_BUSY;
 		goto exit_error;
 	}
+
+	if (tput_data->payload_size < TPUT_TEST_MIN_PAYLOAD_SIZE) {
+		DHD_ERROR(("%s: min payload size is %u !\n", __FUNCTION__,
+			TPUT_TEST_MIN_PAYLOAD_SIZE));
+		err_exit = BCME_BADOPTION;
+		goto exit_error;
+	}
+
 #ifdef PCIE_FULL_DONGLE
 	/*
 	 * 100 bytes to accommodate ether header and tput header. As of today

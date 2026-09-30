@@ -120,6 +120,11 @@
 
 #include <dhd_linux_sock_qos.h>
 
+#ifdef DHD_ART
+#include <net/ieee80211_radiotap.h>
+#include <linux/ieee80211.h>
+#endif /* DHD_ART */
+
 #ifdef CONFIG_COMPAT
 #include <linux/compat.h>
 #endif
@@ -177,6 +182,111 @@
 #endif
 
 #define WME_PRIO2AC(prio)  wme_fifo2ac[prio2fifo[(prio)]]
+
+#ifdef DHD_ART
+static bool
+dhd_art_get_dot11_pkt_type_and_da(const uint8 *pkt, uint16 pkt_len, bool *is_mgmt, const uint8 **da)
+{
+	const struct ieee80211_hdr_3addr *hdr;
+	uint16 frame_ctl;
+
+	if (pkt == NULL || is_mgmt == NULL || da == NULL ||
+		pkt_len < sizeof(struct ieee80211_hdr_3addr)) {
+		return FALSE;
+	}
+
+	hdr = (const struct ieee80211_hdr_3addr *)pkt;
+	frame_ctl = le16_to_cpu(hdr->frame_control);
+
+	if (ieee80211_is_mgmt(frame_ctl)) {
+		*is_mgmt = TRUE;
+	} else if (ieee80211_is_data(frame_ctl)) {
+		*is_mgmt = FALSE;
+	} else {
+		return FALSE;
+	}
+
+	/* DA field location per 802.11 ToDS/FromDS:
+	 *  ToDS=0, FromDS=0 (IBSS):    addr1=DA
+	 *  ToDS=1, FromDS=0 (STA->AP): addr3=DA
+	 *  ToDS=0, FromDS=1 (AP->STA): addr1=DA
+	 *  ToDS=1, FromDS=1 (WDS):     addr3=DA  (addr1 is RA, not DA)
+	 * When ToDS is set, DA is always in addr3; otherwise in addr1.
+	 */
+	if (ieee80211_has_tods(frame_ctl)) {
+		*da = hdr->addr3;
+	} else {
+		*da = hdr->addr1;
+	}
+
+	return TRUE;
+}
+
+static bool
+dhd_art_classify_tx_pkt(const uint8 *pkt, uint16 pkt_len, bool *is_mgmt, const uint8 **da)
+{
+	const struct ieee80211_radiotap_header *radhdr;
+	uint16 rtap_len;
+
+	if (pkt == NULL || is_mgmt == NULL || da == NULL) {
+		return FALSE;
+	}
+
+	if (pkt_len >= sizeof(struct ieee80211_radiotap_header)) {
+		radhdr = (const struct ieee80211_radiotap_header *)pkt;
+		rtap_len = get_unaligned_le16(&radhdr->it_len);
+		if ((rtap_len >= sizeof(struct ieee80211_radiotap_header)) &&
+			(rtap_len < pkt_len) &&
+			dhd_art_get_dot11_pkt_type_and_da(pkt + rtap_len,
+				(uint16)(pkt_len - rtap_len), is_mgmt, da)) {
+			return TRUE;
+		}
+	}
+
+	if (dhd_art_get_dot11_pkt_type_and_da(pkt, pkt_len, is_mgmt, da)) {
+		return TRUE;
+	}
+
+	if (pkt_len >= sizeof(struct ether_header)) {
+		const struct ether_header *eh = (const struct ether_header *)pkt;
+		*is_mgmt = FALSE;
+		*da = eh->ether_dhost;
+		return TRUE;
+	}
+
+	return FALSE;
+}
+
+static void
+dhd_art_update_tx_frame_counters(dhd_pub_t *dhdp, struct sk_buff *skb)
+{
+	bool is_mgmt = FALSE;
+	const uint8 *da = NULL;
+
+	if (dhdp == NULL || skb == NULL || skb->data == NULL) {
+		return;
+	}
+
+	if (!dhd_art_classify_tx_pkt((const uint8 *)skb->data, (uint16)skb->len,
+			&is_mgmt, &da) || da == NULL) {
+		return;
+	}
+
+	if (is_mgmt) {
+		if (is_multicast_ether_addr(da)) {
+			dhdp->art_counters.tx_bcast_mgmt++;
+		} else {
+			dhdp->art_counters.tx_uc_mgmt++;
+		}
+	} else {
+		if (is_multicast_ether_addr(da)) {
+			dhdp->art_counters.tx_mc_data++;
+		} else {
+			dhdp->art_counters.tx_uc_data++;
+		}
+	}
+}
+#endif /* DHD_ART */
 
 void
 dhd_tx_stop_queues(struct net_device *net)
@@ -414,6 +524,24 @@ BCMFASTPATH(__dhd_sendpkt)(dhd_pub_t *dhdp, int ifidx, void *pktbuf)
 		PKTSETPRIO(pktbuf, PRIO_8021D_VO);
 	}
 #endif /* defined(DHD_TX_PROFILE) */
+
+#ifdef DHD_ART
+	/* For ART management frames, override priority to VO so they are placed
+	 * into a dedicated AC_VO flowring, separate from the BE data flowring.
+	 * This avoids management frames sitting behind a deep data queue and
+	 * improves action frame latency at 10-15ms intervals.
+	 */
+	if (DHD_IF_ROLE_ART(dhdp, ifidx)) {
+		bool art_is_mgmt = FALSE;
+		const uint8 *art_da_unused = NULL;
+		dhd_art_classify_tx_pkt((const uint8 *)PKTDATA(dhdp->osh, pktbuf),
+			(uint16)PKTLEN(dhdp->osh, pktbuf), &art_is_mgmt, &art_da_unused);
+		if (art_is_mgmt) {
+			PKTSETPRIO(pktbuf, PRIO_8021D_VO);
+		}
+	}
+#endif /* DHD_ART */
+
 	if (PKTPRIO(pktbuf) > MAXPRIO) {
 		DHD_ERROR_RLMT(("Wrong user prio:%d ifidx:%d\n", PKTPRIO(pktbuf), ifidx));
 		/* non-assert build, print ratelimit error, free packet and exit */
@@ -928,6 +1056,7 @@ BCMFASTPATH(dhd_start_xmit)(struct sk_buff *skb, struct net_device *net)
 #ifdef DHD_ART
 	if (IS_ART_IFACE(net->name)) {
 		dhd->pub.art_counters.tx_packets++;
+		dhd_art_update_tx_frame_counters(&dhd->pub, skb);
 	}
 #endif /* DHD_ART */
 	/*

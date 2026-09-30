@@ -64,7 +64,7 @@ void iif_all_signaler_submission_waiter_put(struct iif_signaler_submission_waite
 
 static struct iif_signaler_submission_waiter_cb *
 iif_signaler_submission_waiter_cb_alloc(struct iif_signaler_submission_waiter *waiter,
-				       struct iif_fence *fence)
+					struct iif_fence *fence)
 {
 	struct iif_signaler_submission_waiter_cb *cb;
 
@@ -144,7 +144,7 @@ static void all_signaler_submitted(struct iif_fence *fence,
 	 */
 	if (!waiter->pending_fences && list_empty(&waiter->cb_list) &&
 	    !fence->all_signaler_submitted_error)
-		eventfd_signal(waiter->ctx, 1);
+		eventfd_signal(waiter->ctx);
 
 	spin_unlock_irqrestore(&waiter->lock, flags);
 

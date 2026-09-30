@@ -150,17 +150,9 @@ PVRSRV_ERROR PDVFSSetUpThreshold(PVRSRV_RGXDEV_INFO *psDevInfo, IMG_UINT32 ui32U
 
 PVRSRV_ERROR PDVFSSetDownDifferential(PVRSRV_RGXDEV_INFO *psDevInfo, IMG_UINT32 ui32DownDifferentialInPct);
 
-/*************************************************************************/ /*!
- @Function	RGXPDVFSCheckCoreClkRateChange
-
- @Description
- Checks if core clock rate has changed since the last snap-shot.
-
- @Input	   psDevInfo : RGX Device
-
- @Return   None
-*/ /**************************************************************************/
-void RGXPDVFSCheckCoreClkRateChange(PVRSRV_RGXDEV_INFO *psDevInfo);
+#if defined(SUPPORT_PDVFS_OPS)
+PVRSRV_ERROR PDVFSSetGovernor(PVRSRV_RGXDEV_INFO *psDevInfo, IMG_UINT32 ui32Governor);
+#endif
 
 void RGXPDVFSCheckUtilisationChange(PVRSRV_RGXDEV_INFO *psDevInfo);
 

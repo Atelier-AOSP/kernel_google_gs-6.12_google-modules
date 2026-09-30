@@ -1,5 +1,5 @@
 #
-# Copyright (C) 2025, Broadcom.
+# Copyright (C) 2026, Broadcom.
 #
 #      Unless you and Broadcom execute a separate written software license
 # agreement governing use of this software, this software is licensed to you
@@ -28,7 +28,6 @@ ifneq ($(KERNEL_SRC),)
  -include $(ROOT_DIR)/private/google-modules/soc/gs/Makefile.include
  EXTRA_CFLAGS+="-Wno-missing-prototypes"
 endif
-EXTRA_CFLAGS += -fstrict-flex-arrays=0
 
 ifneq ($(KERNEL_SRC),)
  KBUILD_OPTIONS += BCMDHD_ROOT=$(shell cd $(KERNEL_SRC); readlink -e $(M))
@@ -39,4 +38,4 @@ all: modules
 
 modules modules_install clean compile_commands.json:
 	$(MAKE) -C $(KERNEL_SRC) M=$(M) $(KBUILD_OPTIONS) \
-		EXTRA_CFLAGS="$(EXTRA_CFLAGS)" KBUILD_EXTRA_SYMBOLS="$(EXTRA_SYMBOLS)" $(@)
+                EXTRA_CFLAGS="$(EXTRA_CFLAGS)" KBUILD_EXTRA_SYMBOLS="$(EXTRA_SYMBOLS)" $(@)

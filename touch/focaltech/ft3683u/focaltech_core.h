@@ -525,6 +525,7 @@ void goog_gti_probe(struct fts_ts_data *ts_data);
 void goog_gti_remove(struct fts_ts_data *ts_data);
 void goog_fts_input_report_b(struct fts_ts_data *data);
 int goog_parse_dt(struct device_node *np, struct fts_ts_platform_data *pdata);
+size_t goog_internal_sttw_setting_read(char *buf, size_t buf_size);
 #endif // IS_ENABLED(CONFIG_GOOG_TOUCH_INTERFACE)
 
 

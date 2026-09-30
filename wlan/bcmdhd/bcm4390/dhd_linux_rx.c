@@ -62,7 +62,11 @@
 #include <linux/rtc.h>
 #include <linux/namei.h>
 #include <asm/uaccess.h>
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0))
+#include <linux/unaligned.h>
+#else
 #include <asm/unaligned.h>
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0) */
 #include <dhd_linux_priv.h>
 
 #include <epivers.h>
@@ -382,14 +386,18 @@ dhd_rx_frame(dhd_pub_t *dhdp, int ifidx, void *pktbuf, int numpkt, uint8 chan)
 	if (ifidx < DHD_MAX_IFS) {
 		ifp = dhd->iflist[ifidx];
 		if (ifp && ifp->net->qdisc) {
+			struct netdev_queue *rxq;
+
 			if (ifp->net->qdisc->ops->cl_ops) {
 				dhd_gro_enable = FALSE;
 				DHD_TRACE(("%s: disable sw gro becasue of"
 						" qdisc tx traffic control\n", __FUNCTION__));
 			}
 
-			if (dev_ingress_queue(ifp->net)) {
-				qdisc = dev_ingress_queue(ifp->net)->qdisc_sleeping;
+			rcu_read_lock();
+			rxq = dev_ingress_queue_rcu(ifp->net);
+			if (rxq) {
+				qdisc = rxq->qdisc_sleeping;
 				if (qdisc != NULL && (qdisc->flags & TCQ_F_INGRESS)) {
 #ifdef CONFIG_NET_CLS_ACT
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0))
@@ -407,6 +415,7 @@ dhd_rx_frame(dhd_pub_t *dhdp, int ifidx, void *pktbuf, int numpkt, uint8 chan)
 #endif /* CONFIG_NET_CLS_ACT */
 				}
 			}
+			rcu_read_unlock();
 		}
 	}
 #ifdef DHD_GRO_ENABLE_HOST_CTRL
@@ -710,6 +719,9 @@ dhd_rx_frame(dhd_pub_t *dhdp, int ifidx, void *pktbuf, int numpkt, uint8 chan)
 			if (ETHER_ISUCAST(eh->ether_dhost)) {
 				if (dhd_find_sta(dhdp, ifidx, (void *)eh->ether_dhost)) {
 					dhdp->rx_forward++; /* Local count */
+#ifdef GOOGLE_DAL_CORE
+					DHD_PKT_SET_FORWARD(pktbuf, 1);
+#endif /* GOOGLE_DAL_CORE */
 					dhd_sendpkt(dhdp, ifidx, pktbuf);
 					continue;
 				}
@@ -809,6 +821,9 @@ dhd_rx_frame(dhd_pub_t *dhdp, int ifidx, void *pktbuf, int numpkt, uint8 chan)
 		if (ntoh16(skb->protocol) == ETHER_TYPE_BRCM) {
 			DHD_LOG_ROUTE_EVENTS(dhdp->logger, skb, skb->len);
 		}
+
+		DHD_LOG_PKT(dhdp->logger, LOG_TYPE_DATA_PKT, skb, skb->len);
+
 		/* Strip header, count, deliver upward */
 		skb_pull(skb, ETH_HLEN);
 
@@ -1380,6 +1395,14 @@ void
 dhd_rx_mon_pkt(dhd_pub_t *dhdp, host_rxbuf_cmpl_t *msg, void *pkt, int ifidx)
 {
 	dhd_info_t *dhd = (dhd_info_t *)dhdp->info;
+
+	if (dhdp->monitor_iface_up == FALSE) {
+		DHD_PRINT(("%s monitor iface is down. dropping the monitor packet\n", __func__));
+		dhd_prhex("[monitor_packet_dump]", (char *)PKTDATA(dhdp->osh, pkt),
+			MIN(PKTLEN(dhdp->osh, pkt), 64), DHD_ERROR_VAL);
+		PKTFREE(dhdp->osh, pkt, FALSE);
+		return;
+	}
 #ifdef HOST_RADIOTAP_CONV
 	if (dhd->host_radiotap_conv) {
 		uint16 len = 0, offset = 0;

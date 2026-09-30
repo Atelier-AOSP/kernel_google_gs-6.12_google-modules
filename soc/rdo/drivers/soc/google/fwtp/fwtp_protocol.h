@@ -419,15 +419,21 @@ struct fwtp_msg_set_filter_config {
  */
 
 /**
+ * FWTP_RING_NUM_ALL - Ring number to add tracepoint to all available rings.
+ */
+#define FWTP_RING_NUM_ALL (-1)
+
+/**
  * struct fwtp_msg_add_tracepoint - FWTP add tracepoint message.
  *
  * @base: Message base.
- * @ring_num: Ring number to add tracepoint to.
+ * @ring_num: Ring number to add tracepoint to. If equal to FWTP_RING_NUM_ALL,
+ *            add to all available rings.
  * @payload: Payload for tracepoint.
  */
 struct fwtp_msg_add_tracepoint {
 	struct fwtp_msg_base base;
-	uint16_t ring_num;
+	int16_t ring_num;
 	uint32_t payload;
 } __packed;
 

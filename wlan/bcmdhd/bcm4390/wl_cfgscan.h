@@ -111,7 +111,6 @@ extern s32 wl_cfgscan_pfn_handler(struct bcm_cfg80211 *cfg,
 extern s32 wl_cfgscan_notify_pfn_complete(struct bcm_cfg80211 *cfg, bcm_struct_cfgdev *cfgdev,
 	const wl_event_msg_t *e, void *data);
 #endif /* GSCAN_SUPPORT || WL_SCHED_SCAN */
-#ifdef WES_SUPPORT
 #ifdef CUSTOMER_SCAN_TIMEOUT_SETTING
 #define CUSTOMER_WL_SCAN_TIMER_INTERVAL_MS	25000 /* Scan timeout */
 enum wl_custom_scan_time_type {
@@ -124,7 +123,6 @@ enum wl_custom_scan_time_type {
 extern s32 wl_cfg80211_custom_scan_time(struct net_device *dev,
 		enum wl_custom_scan_time_type type, int time);
 #endif /* CUSTOMER_SCAN_TIMEOUT_SETTING */
-#endif /* WES_SUPPORT */
 
 #if defined(SUPPORT_RANDOM_MAC_SCAN)
 int wl_cfg80211_set_random_mac(struct net_device *dev, bool enable);
@@ -144,12 +142,23 @@ extern int wl_cfg80211_sched_scan_stop(struct wiphy *wiphy, struct net_device *d
 extern int wl_cfg80211_sched_scan_stop(struct wiphy *wiphy, struct net_device *dev);
 #endif /* LINUX_VER > 4.11 */
 #endif /* WL_SCHED_SCAN */
-extern s32 wl_cfgscan_listen_on_channel(struct bcm_cfg80211 *cfg, struct wireless_dev *wdev,
-		struct ieee80211_channel *channel, unsigned int duration);
+#if defined(WL_PMSR)
+s32
+wl_cfgscan_listen_on_channel(struct bcm_cfg80211 *cfg, struct wireless_dev *wdev,
+	struct ieee80211_channel *channel, unsigned int duration,
+	const u8 *rand_addr);
+#else
+s32
+wl_cfgscan_listen_on_channel(struct bcm_cfg80211 *cfg, struct wireless_dev *wdev,
+	struct ieee80211_channel *channel, unsigned int duration);
+#endif /* WL_PMSR */
 extern void wl_cfgscan_listen_complete_work(struct work_struct *work);
 extern s32 wl_cfgscan_notify_listen_complete(struct bcm_cfg80211 *cfg);
 extern s32 wl_cfgscan_cancel_listen_on_channel(struct bcm_cfg80211 *cfg, bool notify_user);
-#if defined(WL_CFG80211_P2P_DEV_IF)
+#if defined(WL_PMSR)
+extern s32 wl_cfgscan_remain_on_channel(struct wiphy *wiphy, bcm_struct_cfgdev *cfgdev,
+	struct ieee80211_channel *channel, unsigned int duration, u64 *cookie, const u8 *rx_addr);
+#elif defined(WL_CFG80211_P2P_DEV_IF)
 extern s32 wl_cfgscan_remain_on_channel(struct wiphy *wiphy, bcm_struct_cfgdev *cfgdev,
 	struct ieee80211_channel *channel, unsigned int duration, u64 *cookie);
 #else

@@ -42,19 +42,20 @@ config VERISILICON_PLANE_RCD
 	  Choose this option to enable plane based rounded corner implementation
 	  for devices that support it.
 
+config VERISILICON_DC9400_0x20000005
+	bool "VeriSilicon Chip Id 0x20000005"
+	depends on VERISILICON_CHIP_9x00
+	default y
+	help
+	  Choose this option if you want to get VeriSilicon display info of
+	  9400_0x20000005.
+
 config VERISILICON_MIPI_DSI2H
 	bool "Integration with Synopsis MIPI DSI2 Host driver"
 	select DRM_DW_MIPI_DSI2H
 	help
 	  Choose this option to add support for MIPI DSI using Verisilicon
 	  display controller along with Synopsis MIPI DSI2 Host.
-
-config VERISILICON_REGMAP
-	bool "Adds support for VeriSilicon REGMAP"
-	depends on CONFIG_REGMAP
-	help
-	  Choose this option to add support bulk register read/write using
-	  VeriSilicon REGMAP for 9x00 series, otherwise, say N.
 
 config VERISILICON_DISPLAYPORT
 	bool "Enables DisplayPort encoder driver"

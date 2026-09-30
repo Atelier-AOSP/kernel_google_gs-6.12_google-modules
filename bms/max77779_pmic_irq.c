@@ -237,8 +237,8 @@ static int max77779_pmic_irq_probe(struct platform_device *pdev)
 	}
 
 	info->trig_type = 0x00000000;
-	info->domain = irq_domain_add_linear(dev->of_node, MAX77779_NUM_IRQS,
-			&irq_domain_simple_ops, info);
+	info->domain = irq_domain_create_linear(dev_fwnode(dev), MAX77779_NUM_IRQS,
+						&irq_domain_simple_ops, info);
 	if (!info->domain) {
 		dev_err(info->dev, "Unable to get irq domain\n");
 		return -ENODEV;
@@ -252,6 +252,12 @@ static int max77779_pmic_irq_probe(struct platform_device *pdev)
 			return -EINVAL;
 		}
 		irq_set_chip_data(irq, info);
+
+		/* Formalize the nested thread and IRQ hierarchy */
+		irq_set_nested_thread(irq, true);
+		irq_set_parent(irq, info->irq);
+		irq_set_noprobe(irq);
+
 		irq_set_chip_and_handler(irq, &max77779_pmic_irq_chip,
 				handle_simple_irq);
 	}
@@ -292,10 +298,9 @@ static int max77779_pmic_irq_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int max77779_pmic_irq_remove(struct platform_device *pdev)
+static void max77779_pmic_irq_remove(struct platform_device *pdev)
 {
 	device_init_wakeup(&pdev->dev, false);
-	return 0;
 }
 
 static const struct platform_device_id max77779_pmic_irq_id[] = {

@@ -1,7 +1,7 @@
 /*
  * Linux OS Independent Layer
  *
- * Copyright (C) 2025, Broadcom.
+ * Copyright (C) 2026, Broadcom.
  *
  *      Unless you and Broadcom execute a separate written software license
  * agreement governing use of this software, this software is licensed to you
@@ -22,10 +22,6 @@
  */
 
 #define LINUX_PORT
-
-#ifdef BCMDONGLEHOST
-#include <linux/sched/clock.h>
-#endif
 
 #include <typedefs.h>
 #include <bcmendian.h>
@@ -188,7 +184,7 @@ typedef struct dhd_map_item {
 typedef struct dhd_map_record {
 	uint32 items;		/* number of total items */
 	uint32 idx;		/* current index of metadata */
-	dhd_map_item_t map[];	/* metadata storage */
+	dhd_map_item_t map[0];	/* metadata storage */
 } dhd_map_log_t;
 
 void
@@ -2163,19 +2159,6 @@ kernel_read_compat(struct file *file, loff_t offset, char *addr, unsigned long c
 #endif /* DHD_SUPPORT_VFS_CALL */
 }
 #endif /* (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)) */
-
-/* Linux specific multipurpose spinlock API */
-void *
-osl_spin_lock_init(osl_t *osh)
-{
-	/* Adding 4 bytes since the sizeof(spinlock_t) could be 0 */
-	/* if CONFIG_SMP and CONFIG_DEBUG_SPINLOCK are not defined */
-	/* and this results in kernel asserts in internal builds */
-	spinlock_t * lock = MALLOC(osh, sizeof(spinlock_t) + 4);
-	if (lock)
-		spin_lock_init(lock);
-	return ((void *)lock);
-}
 
 void
 osl_spin_lock_deinit(osl_t *osh, void *lock)

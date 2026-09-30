@@ -14,7 +14,9 @@
 #include <linux/dma-mapping.h>
 #include <linux/dma-resv.h>
 #include <linux/err.h>
+#include <linux/fs.h>
 #include <linux/gfp_types.h>
+#include <linux/iosys-map.h>
 #include <linux/math.h>
 #include <linux/mm.h>
 #include <linux/mm_types.h>
@@ -29,6 +31,8 @@
 #include <linux/swap.h>
 #include <linux/types.h>
 #include <linux/uaccess.h>
+#include <linux/vmalloc.h>
+#include <trace/events/gcip.h>
 
 #include <gcip/gcip-iommu.h>
 #include <gcip/gcip-mapping.h>
@@ -83,9 +87,10 @@ static unsigned int gcip_get_gup_flags(u64 host_addr, struct device *dev,
 	struct vm_area_struct *vma;
 	unsigned int gup_flags;
 	vm_flags_t vm_flags;
+	unsigned long untagged_host_addr = untagged_addr(host_addr);
 
 	mmap_read_lock(current->mm);
-	vma = vma_lookup(current->mm, host_addr & PAGE_MASK);
+	vma = vma_lookup(current->mm, untagged_host_addr & PAGE_MASK);
 	if (vma)
 		vm_flags = vma->vm_flags;
 	mmap_read_unlock(current->mm);
@@ -186,14 +191,15 @@ static int gcip_pin_user_pages(struct device *dev, struct page **pages, unsigned
 			break;
 
 		if (ret >= 0) {
-			dev_err(dev, "Can only pin %u of %u pages requested", ret, num_pages);
+			dev_warn(dev, "try #%d pinned %u of %u pages requested", tried + 1, ret,
+				 num_pages);
 			for (i = 0; i < ret; i++)
 				unpin_user_page(pages[i]);
 		}
 		ret = 0;
 	}
-	if (tried > 0)
-		dev_info(dev, "mapping required %d retries with LRU cache disabled", tried);
+	if (tried > 0 && (ret == num_pages))
+		dev_info(dev, "pinning required %d retries with LRU cache disabled", tried);
 
 	return ret;
 }
@@ -205,7 +211,7 @@ static int gcip_pin_user_pages(struct device *dev, struct page **pages, unsigned
  * @host_address: The requested host address.
  * @num_pages: The requested number of pages.
  * @gup_flags: The pointer gup_flags for pinning user pages.
- *             The flag FOLL_WRITE in gup_flags may be reomved if the user pages cannot be pinned
+ *             The flag FOLL_WRITE in gup_flags may be removed if the user pages cannot be pinned
  *             with write access.
  * @pin_user_pages_lock: The lock to protect pin_user_page
  * @map_debug_flags: Pointer to initialized gcip_map_debug_flags, bits may be set for any findings
@@ -242,7 +248,7 @@ gcip_mapping_alloc_and_pin_user_pages(struct device *dev, u64 host_address, uint
 	if (!(*gup_flags & FOLL_WRITE))
 		goto err_free_pages;
 
-	dev_warn_ratelimited(dev, "pin failed (ret=%d), assuming buffer is read-only", ret);
+	dev_warn_ratelimited(dev, "writeable pin failed (ret=%d), retrying read-only", ret);
 	*gup_flags &= ~FOLL_WRITE;
 	*map_debug_flags |= GCIP_MAP_DEBUG_ASSUME_RDONLY;
 
@@ -295,7 +301,7 @@ static struct sg_table *gcip_mapping_buffer_sgt_create(struct device *dev, u64 h
 	if (size == 0)
 		return ERR_PTR(-EINVAL);
 
-	if (!access_ok((const void *)host_address, size)) {
+	if (!access_ok(u64_to_user_ptr(host_address), size)) {
 		dev_err(dev, "invalid address range in buffer map request");
 		return ERR_PTR(-EFAULT);
 	}
@@ -366,7 +372,7 @@ err_unpin_page:
  * @dir: The DMA direction of the mapping.
  * @mm: The mm_struct to maintain pinned_vm.
  *
- * If the @sgt has never been mapped, pass DMA_NONE for @dir to skip set_page_dirty().
+ * If the @sgt has never been mapped, pass DMA_NONE for @dir to skip set_page_dirty_lock().
  */
 static void gcip_mapping_buffer_sgt_destroy(struct sg_table *sgt, enum dma_data_direction dir,
 					    struct mm_struct *mm)
@@ -378,7 +384,7 @@ static void gcip_mapping_buffer_sgt_destroy(struct sg_table *sgt, enum dma_data_
 	for_each_sg_page(sgt->sgl, &sg_iter, sgt->orig_nents, 0) {
 		page = sg_page_iter_page(&sg_iter);
 		if (dir == DMA_FROM_DEVICE || dir == DMA_BIDIRECTIONAL)
-			set_page_dirty(page);
+			set_page_dirty_lock(page);
 		unpin_user_page(page);
 		num_pages++;
 	}
@@ -476,7 +482,6 @@ struct gcip_mapping *gcip_mapping_buffer_map_to_iova(struct gcip_iommu_domain *d
 	mapping->type = GCIP_MAPPING_TYPE_BUFFER;
 	mapping->sgt = sgt;
 	mapping->device_address = sg_dma_address(sgt->sgl) + offset_in_page(host_address);
-	mapping->user_specified_daddr = iova;
 	mapping->alloced_iova = iova ? 0 : sg_dma_address(sgt->sgl);
 	mapping->gcip_map_flags = gcip_map_flags;
 	mapping->dir = GCIP_MAP_FLAGS_GET_DMA_DIRECTION(gcip_map_flags);
@@ -531,7 +536,7 @@ static void gcip_mapping_buffer_unmap(struct gcip_mapping *mapping)
 
 	gcip_mapping_buffer_flush_sgt(buffer_mapping);
 
-	if (!mapping->user_specified_daddr)
+	if (mapping->alloced_iova)
 		gcip_iommu_free_iova(mapping->domain, mapping->alloced_iova, mapping->size);
 
 	mmdrop(buffer_mapping->owning_mm);
@@ -699,10 +704,16 @@ static struct sg_table *gcip_mapping_dmabuf_sgt_create(struct device *dev, struc
 	struct sg_table *sgt_default;
 	int ret;
 
+	if (!(dmabuf->file->f_mode & FMODE_WRITE) && dir != DMA_TO_DEVICE) {
+		gcip_map_flags &= ~GCIP_MAP_MASK_DMA_DIRECTION;
+		gcip_map_flags |= ((u64)(DMA_TO_DEVICE) << GCIP_MAP_FLAGS_DMA_DIRECTION_OFFSET);
+		dir = DMA_TO_DEVICE;
+	}
+
+	trace_gcip_map_dmabuf_attach(dev, dmabuf);
 	attachment = dma_buf_attach(dmabuf, dev);
 	if (IS_ERR(attachment)) {
-		dev_err(dev, "Failed to attach dma-buf (ret=%ld, name=%s)\n", PTR_ERR(attachment),
-			dmabuf->name);
+		dev_err(dev, "Failed to attach dma-buf %s: %ld", dmabuf->name, PTR_ERR(attachment));
 		return ERR_CAST(attachment);
 	}
 
@@ -710,12 +721,14 @@ static struct sg_table *gcip_mapping_dmabuf_sgt_create(struct device *dev, struc
 
 	/* Map the attachment into the default domain. */
 	dma_resv_lock(dmabuf->resv, NULL);
+	trace_gcip_map_dmabuf_map_attachment_start(dev, dmabuf);
 	sgt_default = dma_buf_map_attachment(attachment, dir);
+	trace_gcip_map_dmabuf_map_attachment_end(dev, dmabuf);
 	dma_resv_unlock(dmabuf->resv);
 	if (IS_ERR(sgt_default)) {
 		ret = PTR_ERR(sgt_default);
-		dev_err(dev, "Failed to get sgt from attachment (ret=%d, name=%s, size=%lu)\n", ret,
-			dmabuf->name, dmabuf->size);
+		dev_err(dev, "Failed to map dmabuf %s size %zu to default domain: %d", dmabuf->name,
+			dmabuf->size, ret);
 		goto err_detach_dmabuf;
 	}
 
@@ -788,76 +801,166 @@ err_alloc_sgt:
 }
 
 /**
- * gcip_mapping_dmabuf_map_sgt_to_iova() - Prepare the sg_table of a dmabuf and map it to the
- *                                         domain at given IOVA.
- * @domain: The desired IOMMU domain where the sgt should be mapped.
- * @dmabuf: The shared dma-buf object.
- * @iova: The target IOVA to map @sgt.
- * @map_flags_ptr: The pointer to the gcip_map_flags.
- * @attach_ptr: The pointer to return the device attachment of @dmabuf.
- * @sgt_default_ptr: The pointer to return the default sg_table.
+ * gcip_mapping_dmabuf_no_kernel_map() - Handle DMA_ATTR_NO_KERNEL_MAPPING dmabuf mappings.
  *
- * The @gcip_map_flags is passed by pointer because it is possible to be modified by this function.
+ * @dmabuf_mapping: The gcip_dmabuf_mapping being mapped.
+ * @iova: If non-zero map to this (client domain) IOVA; if zero allocate a new IOVA.
+ * @client_context_map_flags: gcip_map_flags to use for the client context mapping.
  *
- * If @iova is 0, a new IOVA will be allocated from the pool.
- *
- * Return: The pointer to the sg_table on success, or the pointer to a negative errno otherwise.
+ * Return: zero on success, or a negative errno.
  */
-static struct sg_table *gcip_mapping_dmabuf_map_sgt_to_iova(struct gcip_iommu_domain *domain,
-							    struct dma_buf *dmabuf, dma_addr_t iova,
-							    u64 *map_flags_ptr,
-							    struct dma_buf_attachment **attach_ptr,
-							    struct sg_table **sgt_default_ptr)
+static int gcip_mapping_dmabuf_no_kernel_map(struct gcip_dmabuf_mapping *dmabuf_mapping,
+					     dma_addr_t iova, u64 client_context_map_flags)
 {
-	struct device *dev = domain->dev;
-	u64 gcip_map_flags = *map_flags_ptr;
-	struct dma_buf_attachment *attachment;
-	struct sg_table *sgt_default, *sgt_ret;
-	int nents_mapped;
+	struct gcip_mapping *mapping = &dmabuf_mapping->mapping;
+	struct device *dev = mapping->domain->dev;
+	struct iommu_domain *default_domain = iommu_get_domain_for_dev(dev);
+	dma_addr_t default_domain_iova = sg_dma_address(dmabuf_mapping->sgt_default->sgl);
+	phys_addr_t paddr;
 	int ret;
 
-	sgt_default =
-		gcip_mapping_dmabuf_sgt_create(domain->dev, dmabuf, &gcip_map_flags, &attachment);
-	if (IS_ERR(sgt_default)) {
-		ret = PTR_ERR(sgt_default);
-		dev_err(dev, "Failed to create sg_table for dmabuf (%d)", ret);
-		return ERR_CAST(sgt_default);
+	if (!default_domain) {
+		dev_err(dev, "no-kernel-map dmabuf default domain lookup failed");
+		return -ENODEV;
 	}
 
-	if (domain->default_domain) {
-		sgt_ret = sgt_default;
-		goto out;
+	if (dmabuf_mapping->sgt_default->orig_nents != 1 ||
+	    sg_dma_len(dmabuf_mapping->sgt_default->sgl) != mapping->size) {
+		dev_err(dev,
+			"no-kernel-map dmabuf scatterlist verify failed: size=%u orig_nents=%u",
+			sg_dma_len(dmabuf_mapping->sgt_default->sgl),
+			dmabuf_mapping->sgt_default->orig_nents);
+		return -EIO;
 	}
 
-	sgt_ret = copy_alloc_sg_table(sgt_default);
-	if (IS_ERR(sgt_ret)) {
-		ret = PTR_ERR(sgt_ret);
-		dev_err(domain->dev, "Failed to copy sg_table (ret=%d)\n", ret);
-		goto err_destroy_sgt;
+	paddr = iommu_iova_to_phys(default_domain, default_domain_iova);
+	if (!paddr) {
+		dev_err(dev, "no-kernel-map dmabuf physaddr lookup failed iova=%pad",
+			&default_domain_iova);
+		return -EIO;
 	}
 
-	nents_mapped = gcip_iommu_domain_map_sgt_to_iova(domain, sgt_ret, iova, &gcip_map_flags);
-	if (!nents_mapped) {
-		ret = -ENOSPC;
-		dev_err(domain->dev, "Failed to map dmabuf to IOMMU domain (ret=%d)\n", ret);
-		goto err_free_sgt_ret;
+	mapping->device_address = iova;
+	if (!mapping->device_address) {
+		mapping->device_address = gcip_iommu_alloc_iova(mapping->domain, mapping->size,
+								mapping->gcip_map_flags);
+		if (!mapping->device_address) {
+			dev_err(dev, "no-kernel-map dmabuf IOVA alloc failed size=%zu",
+				mapping->size);
+			return -ENOSPC;
+		}
 	}
 
-out:
-	*attach_ptr = attachment;
-	*sgt_default_ptr = sgt_default;
-	*map_flags_ptr = gcip_map_flags;
+	ret = gcip_iommu_map(mapping->domain, mapping->device_address, paddr, mapping->size,
+			     client_context_map_flags);
+	if (ret) {
+		dev_err(dev, "no-kernel-map dmabuf client domain map failed: %d", ret);
+		if (!iova)
+			gcip_iommu_free_iova(mapping->domain, mapping->device_address,
+					     mapping->size);
+	}
 
-	return sgt_ret;
+	return ret;
+}
 
-err_free_sgt_ret:
-	sg_free_table(sgt_ret);
-	kfree(sgt_ret);
+/**
+ * gcip_mapping_dmabuf_map_sgt_to_iova() - Prepare the sg_table of a dmabuf and map it to the
+ *                                         domain at the given IOVA (or a new IOVA if zero).
+ * @dmabuf_mapping: The gcip_dmabuf_mapping being mapped.
+ * @iova: The IOVA for the mapping, or if zero a new IOVA will be allocated from the pool.
+ *
+ * Return: Zero on success, or a negative errno.  @dmabuf_mapping fields are modified to hold
+ *         default and client context sg_tables and IOVAs, updated mapping flags, etc.
+ */
+static int gcip_mapping_dmabuf_map_sgt_to_iova(struct gcip_dmabuf_mapping *dmabuf_mapping,
+					       dma_addr_t iova)
+{
+	struct gcip_mapping *mapping = &dmabuf_mapping->mapping;
+	struct device *dev = mapping->domain->dev;
+	u64 client_context_map_flags;
+	int ret;
+
+	dmabuf_mapping->sgt_default = gcip_mapping_dmabuf_sgt_create(
+		dev, dmabuf_mapping->dma_buf, &mapping->gcip_map_flags,
+		&dmabuf_mapping->dma_buf_attachment);
+	if (IS_ERR(dmabuf_mapping->sgt_default)) {
+		ret = PTR_ERR(dmabuf_mapping->sgt_default);
+		return ret;
+	}
+
+	if (mapping->domain->default_domain) {
+		mapping->sgt = dmabuf_mapping->sgt_default;
+		mapping->device_address = sg_dma_address(mapping->sgt->sgl);
+		return 0;
+	}
+
+	/*
+	 * If DMA_ATTR_PRIVILEGED or DMA_ATTR_NO_CACHE are set in the attrs provided by the heap
+	 * exporter then this mapping is from the system-uncached heap. That attr signalled the
+	 * SysMMU/SMMU driver to remove shareability/IOMMU_CACHE from the default domain mapping
+	 * (if it was requested), since this is invalid (and tends to hit bogus AP cache lines).
+	 * Also turn off coherency/IOMMU_CACHE in our per-context mapping.
+	 */
+#if defined(DMA_ATTR_NO_CACHE)
+	if (dmabuf_mapping->dma_buf_attachment->dma_map_attrs &
+	    (DMA_ATTR_NO_CACHE | DMA_ATTR_PRIVILEGED))
+#else
+	if (dmabuf_mapping->dma_buf_attachment->dma_map_attrs & DMA_ATTR_PRIVILEGED)
+#endif
+		mapping->gcip_map_flags &= ~BIT(GCIP_MAP_FLAGS_DMA_COHERENT_OFFSET);
+
+	/*
+	 * Force SKIP_CPU_SYNC for the per-context mapping.  If SKIP_CPU_SYNC was set by the dma-buf
+	 * exporter, or requested by IP client, then we don't need CMOs for our client context
+	 * mapping here.  If SKIP_CPU_SYNC isn't set then the associated CMOs were performed for the
+	 * default domain mapping by the dma-buf exporter during the dma_buf_map_attachment call; we
+	 * don't need a second sync here.  We make a copy of the gcip_map_flags to avoid modifying
+	 * the flags reported via debugfs, which could be confusing.
+	 */
+	client_context_map_flags = mapping->gcip_map_flags |
+				   (DMA_ATTR_SKIP_CPU_SYNC << GCIP_MAP_FLAGS_DMA_ATTR_OFFSET);
+
+	if (dmabuf_mapping->dma_buf_attachment->dma_map_attrs & DMA_ATTR_NO_KERNEL_MAPPING) {
+		ret = gcip_mapping_dmabuf_no_kernel_map(dmabuf_mapping, iova,
+							client_context_map_flags);
+		if (ret)
+			goto err_destroy_sgt;
+		mapping->sgt = NULL;
+	} else {
+		int nents_mapped;
+
+		mapping->sgt = copy_alloc_sg_table(dmabuf_mapping->sgt_default);
+		if (IS_ERR(mapping->sgt)) {
+			ret = PTR_ERR(mapping->sgt);
+			dev_err(mapping->domain->dev,
+				"Failed to copy sg_table for client domain: %d", ret);
+			goto err_destroy_sgt;
+		}
+
+		nents_mapped = gcip_iommu_domain_map_sgt_to_iova(mapping->domain, mapping->sgt,
+								 iova, &client_context_map_flags);
+		if (!nents_mapped) {
+			ret = -ENOSPC;
+			dev_err(mapping->domain->dev, "Failed to map dmabuf to client domain: %d",
+				ret);
+			goto err_free_client_sgt;
+		}
+
+		mapping->device_address = sg_dma_address(mapping->sgt->sgl);
+	}
+
+	mapping->alloced_iova = iova ? 0 : mapping->device_address;
+	return 0;
+
+err_free_client_sgt:
+	sg_free_table(mapping->sgt);
+	kfree(mapping->sgt);
 err_destroy_sgt:
-	gcip_mapping_dmabuf_sgt_destroy(sgt_default, dmabuf, attachment,
-					GCIP_MAP_FLAGS_GET_DMA_DIRECTION(gcip_map_flags));
+	gcip_mapping_dmabuf_sgt_destroy(dmabuf_mapping->sgt_default, dmabuf_mapping->dma_buf,
+					dmabuf_mapping->dma_buf_attachment,
+					GCIP_MAP_FLAGS_GET_DMA_DIRECTION(mapping->gcip_map_flags));
 
-	return ERR_PTR(ret);
+	return ret;
 }
 
 struct gcip_mapping *gcip_mapping_dmabuf_map_to_iova(struct gcip_iommu_domain *domain,
@@ -866,39 +969,27 @@ struct gcip_mapping *gcip_mapping_dmabuf_map_to_iova(struct gcip_iommu_domain *d
 {
 	struct gcip_dmabuf_mapping *dmabuf_mapping;
 	struct gcip_mapping *mapping;
-	struct dma_buf_attachment *attachment;
-	struct sg_table *sgt, *sgt_default;
 	int ret;
 
 	dmabuf_mapping = kzalloc(sizeof(*dmabuf_mapping), GFP_KERNEL);
 	if (!dmabuf_mapping)
 		return ERR_PTR(-ENOMEM);
-
-	sgt = gcip_mapping_dmabuf_map_sgt_to_iova(domain, dmabuf, iova, &gcip_map_flags,
-						  &attachment, &sgt_default);
-	if (IS_ERR(sgt)) {
-		ret = PTR_ERR(sgt);
-		goto err_free_mapping;
-	}
-
 	get_dma_buf(dmabuf);
 	dmabuf_mapping->dma_buf = dmabuf;
-	dmabuf_mapping->dma_buf_attachment = attachment;
-	dmabuf_mapping->sgt_default = sgt_default;
-
 	mapping = &dmabuf_mapping->mapping;
 	mapping->domain = domain;
 	mapping->size = dmabuf->size;
 	mapping->type = GCIP_MAPPING_TYPE_DMABUF;
-	mapping->user_specified_daddr = iova;
-	mapping->sgt = sgt;
-	mapping->device_address = sg_dma_address(sgt->sgl);
 	mapping->gcip_map_flags = gcip_map_flags;
-	mapping->dir = GCIP_MAP_FLAGS_GET_DMA_DIRECTION(gcip_map_flags);
+	ret = gcip_mapping_dmabuf_map_sgt_to_iova(dmabuf_mapping, iova);
+	if (ret)
+		goto err_free_mapping;
 
+	mapping->dir = GCIP_MAP_FLAGS_GET_DMA_DIRECTION(mapping->gcip_map_flags);
 	return mapping;
 
 err_free_mapping:
+	dma_buf_put(dmabuf);
 	kfree(dmabuf_mapping);
 
 	return ERR_PTR(ret);
@@ -910,6 +1001,106 @@ struct gcip_mapping *gcip_mapping_dmabuf_map(struct gcip_iommu_domain *domain,
 	return gcip_mapping_dmabuf_map_to_iova(domain, dmabuf, 0, gcip_map_flags);
 }
 
+static int gcip_mapping_dmabuf_vmap(struct gcip_mapping *mapping, struct iosys_map *map)
+{
+	struct gcip_dmabuf_mapping *dmabuf_mapping = to_dmabuf_mapping(mapping);
+
+	return dma_buf_vmap_unlocked(dmabuf_mapping->dma_buf, map);
+}
+
+static int gcip_mapping_buffer_vmap(struct gcip_mapping *mapping, struct iosys_map *map)
+{
+	unsigned int npages, page_idx = 0;
+	struct sg_page_iter sg_iter;
+	struct page **pages;
+	void *vaddr;
+	int ret;
+
+	if (!mapping->sgt)
+		return -EINVAL;
+
+	/*
+	 * Calculate the number of pages represented by the mapping. Using mapping->size directly
+	 * to get the count of continuous pages for the overall footprint.
+	 */
+	npages = mapping->size >> PAGE_SHIFT;
+	if (npages == 0)
+		return -EINVAL;
+
+	pages = kvmalloc_array(npages, sizeof(*pages), GFP_KERNEL);
+	if (!pages)
+		return -ENOMEM;
+
+	for_each_sg_page(mapping->sgt->sgl, &sg_iter, mapping->sgt->orig_nents, 0) {
+		if (WARN_ON_ONCE(page_idx >= npages)) {
+			ret = -EFAULT;
+			goto err_free_pages;
+		}
+		pages[page_idx++] = sg_page_iter_page(&sg_iter);
+	}
+
+	if (WARN_ON_ONCE(page_idx != npages)) {
+		ret = -EFAULT;
+		goto err_free_pages;
+	}
+
+	vaddr = vmap(pages, npages, VM_MAP, PAGE_KERNEL);
+	if (!vaddr) {
+		ret = -ENOMEM;
+		goto err_free_pages;
+	}
+
+	kvfree(pages);
+	iosys_map_set_vaddr(map, vaddr + offset_in_page(mapping->device_address));
+	return 0;
+
+err_free_pages:
+	kvfree(pages);
+	return ret;
+}
+
+int gcip_mapping_vmap(struct gcip_mapping *mapping, struct iosys_map *map)
+{
+	iosys_map_clear(map);
+
+	if (mapping->type == GCIP_MAPPING_TYPE_DMABUF)
+		return gcip_mapping_dmabuf_vmap(mapping, map);
+	else if (mapping->type == GCIP_MAPPING_TYPE_BUFFER)
+		return gcip_mapping_buffer_vmap(mapping, map);
+
+	return -EINVAL;
+}
+
+static void gcip_mapping_dmabuf_vunmap(struct gcip_mapping *mapping, struct iosys_map *map)
+{
+	struct gcip_dmabuf_mapping *dmabuf_mapping = to_dmabuf_mapping(mapping);
+
+	if (iosys_map_is_null(map))
+		return;
+
+	dma_buf_vunmap_unlocked(dmabuf_mapping->dma_buf, map);
+	iosys_map_clear(map);
+}
+
+static void gcip_mapping_buffer_vunmap(struct gcip_mapping *mapping, struct iosys_map *map)
+{
+	if (iosys_map_is_null(map))
+		return;
+
+	vunmap(PTR_ALIGN_DOWN(map->vaddr, PAGE_SIZE));
+	iosys_map_clear(map);
+}
+
+void gcip_mapping_vunmap(struct gcip_mapping *mapping, struct iosys_map *map)
+{
+	if (mapping->type == GCIP_MAPPING_TYPE_DMABUF)
+		gcip_mapping_dmabuf_vunmap(mapping, map);
+	else if (mapping->type == GCIP_MAPPING_TYPE_BUFFER)
+		gcip_mapping_buffer_vunmap(mapping, map);
+	else
+		iosys_map_clear(map);
+}
+
 /**
  * gcip_mapping_dmabuf_unmap() - Unmaps the dma buf mapping.
  * @mapping: The pointer of the mapping instance to be unmapped.
@@ -919,16 +1110,40 @@ struct gcip_mapping *gcip_mapping_dmabuf_map(struct gcip_iommu_domain *domain,
 static void gcip_mapping_dmabuf_unmap(struct gcip_mapping *mapping)
 {
 	struct gcip_dmabuf_mapping *dmabuf_mapping = to_dmabuf_mapping(mapping);
+	u64 client_context_map_flags;
 
 	if (!mapping->domain->default_domain) {
-		if (mapping->user_specified_daddr)
-			gcip_iommu_domain_unmap_sgt_from_iova(mapping->domain, mapping->sgt,
-							      mapping->gcip_map_flags);
-		else
-			gcip_iommu_domain_unmap_sgt(mapping->domain, mapping->sgt,
-						    mapping->gcip_map_flags);
-		sg_free_table(mapping->sgt);
-		kfree(mapping->sgt);
+		/*
+		 * Force SKIP_CPU_SYNC for unmap of the per-context mapping.  If SKIP_CPU_SYNC was
+		 * set by the dma-buf exporter then we don't need CMOs for our client context
+		 * mapping here.  If SKIP_CPU_SYNC isn't set then the associated CMOs will be
+		 * performed for the default domain mapping by the dma-buf exporter during the
+		 * dma_buf_unmap_attachment call; we don't need a duplicate sync here.
+		 */
+		client_context_map_flags =
+			mapping->gcip_map_flags |
+			(DMA_ATTR_SKIP_CPU_SYNC << GCIP_MAP_FLAGS_DMA_ATTR_OFFSET);
+
+		if (dmabuf_mapping->dma_buf_attachment->dma_map_attrs &
+		    DMA_ATTR_NO_KERNEL_MAPPING) {
+			/* We only have a single contiguous range to unmap. */
+			gcip_iommu_unmap(mapping->domain, mapping->device_address, mapping->size);
+			if (mapping->alloced_iova)
+				gcip_iommu_free_iova(mapping->domain, mapping->alloced_iova,
+						     mapping->size);
+		} else {
+			if (mapping->alloced_iova)
+				gcip_iommu_domain_unmap_sgt(mapping->domain, mapping->sgt,
+							    client_context_map_flags);
+			else
+				gcip_iommu_domain_unmap_sgt_from_iova(mapping->domain, mapping->sgt,
+								      client_context_map_flags);
+		}
+
+		if (mapping->sgt) {
+			sg_free_table(mapping->sgt);
+			kfree(mapping->sgt);
+		}
 	}
 
 	gcip_mapping_dmabuf_sgt_destroy(dmabuf_mapping->sgt_default, dmabuf_mapping->dma_buf,
@@ -955,19 +1170,30 @@ static void entry_show_dma_addrs(struct gcip_mapping *mapping, struct seq_file *
 		}
 		seq_puts(s, "]");
 	}
-	seq_puts(s, "\n");
 }
 
 void gcip_mapping_dmabuf_show(struct gcip_mapping *mapping, struct seq_file *s)
 {
 	static const char *dma_dir_tbl[4] = { "rw", "r", "w", "?" };
 	struct gcip_dmabuf_mapping *dmabuf_mapping = to_dmabuf_mapping(mapping);
+	phys_addr_t pa = 0;
+	unsigned long attrs = GCIP_MAP_FLAGS_GET_DMA_ATTR(mapping->gcip_map_flags);
+
+	if (dmabuf_mapping->dma_buf_attachment->dma_map_attrs & DMA_ATTR_NO_KERNEL_MAPPING)
+		pa = iommu_iova_to_phys(mapping->domain->domain, mapping->device_address);
+	else
+		pa = sg_phys(mapping->sgt->sgl);
 
 	seq_printf(s, "  %pad %lu %s %s %pad", &mapping->device_address,
 		   DIV_ROUND_UP(mapping->size, PAGE_SIZE), dma_dir_tbl[mapping->dir],
 		   dmabuf_mapping->dma_buf->exp_name,
 		   &sg_dma_address(dmabuf_mapping->sgt_default->sgl));
 	entry_show_dma_addrs(mapping, s);
+	seq_printf(s, " %pap", &pa);
+	seq_printf(s, " %c%c%c\n",
+		   GCIP_MAP_FLAGS_GET_DMA_COHERENT(mapping->gcip_map_flags) ? 'C' : '.',
+		   attrs & DMA_ATTR_SKIP_CPU_SYNC ? 'S' : '.',
+		   attrs & DMA_ATTR_NO_KERNEL_MAPPING ? 'N' : '.');
 }
 
 size_t gcip_mapping_dmabuf_hiorder_size(struct gcip_mapping *mapping)

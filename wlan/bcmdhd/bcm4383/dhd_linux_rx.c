@@ -386,14 +386,18 @@ dhd_rx_frame(dhd_pub_t *dhdp, int ifidx, void *pktbuf, int numpkt, uint8 chan)
 	if (ifidx < DHD_MAX_IFS) {
 		ifp = dhd->iflist[ifidx];
 		if (ifp && ifp->net->qdisc) {
+			struct netdev_queue *rxq;
+
 			if (ifp->net->qdisc->ops->cl_ops) {
 				dhd_gro_enable = FALSE;
 				DHD_TRACE(("%s: disable sw gro becasue of"
 						" qdisc tx traffic control\n", __FUNCTION__));
 			}
 
-			if (dev_ingress_queue(ifp->net)) {
-				qdisc = dev_ingress_queue(ifp->net)->qdisc_sleeping;
+			rcu_read_lock();
+			rxq = dev_ingress_queue_rcu(ifp->net);
+			if (rxq) {
+				qdisc = rxq->qdisc_sleeping;
 				if (qdisc != NULL && (qdisc->flags & TCQ_F_INGRESS)) {
 #ifdef CONFIG_NET_CLS_ACT
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0))
@@ -411,6 +415,7 @@ dhd_rx_frame(dhd_pub_t *dhdp, int ifidx, void *pktbuf, int numpkt, uint8 chan)
 #endif /* CONFIG_NET_CLS_ACT */
 				}
 			}
+			rcu_read_unlock();
 		}
 	}
 #ifdef DHD_GRO_ENABLE_HOST_CTRL
@@ -1288,6 +1293,78 @@ dhd_sched_rxf(dhd_pub_t *dhdp, void *skb)
 }
 
 #define MIN_80211_PKTLEN	14u
+
+#ifdef DHD_ART
+static bool
+dhd_art_get_dot11_pkt_type_and_da(const uint8 *pkt, uint16 pkt_len, bool *is_mgmt, const uint8 **da)
+{
+	const struct ieee80211_hdr_3addr *hdr;
+	uint16 frame_ctl;
+
+	if (pkt == NULL || is_mgmt == NULL || da == NULL ||
+		pkt_len < sizeof(struct ieee80211_hdr_3addr)) {
+		return FALSE;
+	}
+
+	hdr = (const struct ieee80211_hdr_3addr *)pkt;
+	frame_ctl = le16_to_cpu(hdr->frame_control);
+
+	if (ieee80211_is_mgmt(frame_ctl)) {
+		*is_mgmt = TRUE;
+	} else if (ieee80211_is_data(frame_ctl)) {
+		*is_mgmt = FALSE;
+	} else {
+		return FALSE;
+	}
+
+	if (ieee80211_has_tods(frame_ctl) && !ieee80211_has_fromds(frame_ctl)) {
+		*da = hdr->addr3;
+	} else {
+		*da = hdr->addr1;
+	}
+
+	return TRUE;
+}
+
+static void
+dhd_art_update_rx_frame_counters(dhd_pub_t *dhdp, struct sk_buff *skb)
+{
+	struct ieee80211_radiotap_header *radhdr;
+	bool is_mgmt = FALSE;
+	const uint8 *da = NULL;
+
+	if (dhdp == NULL || skb == NULL || skb->data == NULL ||
+		skb->len < sizeof(struct ieee80211_radiotap_header)) {
+		return;
+	}
+
+	radhdr = (struct ieee80211_radiotap_header *)skb->data;
+	if ((radhdr->it_len < sizeof(struct ieee80211_radiotap_header)) ||
+		(radhdr->it_len >= skb->len)) {
+		return;
+	}
+
+	if (!dhd_art_get_dot11_pkt_type_and_da((const uint8 *)skb->data + radhdr->it_len,
+		(uint16)(skb->len - radhdr->it_len), &is_mgmt, &da) || da == NULL) {
+		return;
+	}
+
+	if (is_mgmt) {
+		if (is_multicast_ether_addr(da)) {
+			dhdp->art_counters.rx_bcast_mgmt++;
+		} else {
+			dhdp->art_counters.rx_uc_mgmt++;
+		}
+	} else {
+		if (is_multicast_ether_addr(da)) {
+			dhdp->art_counters.rx_mc_data++;
+		} else {
+			dhdp->art_counters.rx_uc_data++;
+		}
+	}
+}
+#endif /* DHD_ART */
+
 s32
 dhd_validate_monitor_packet_sanity(struct sk_buff *skb, dhd_pub_t *dhdp)
 {
@@ -1370,15 +1447,15 @@ dhd_validate_monitor_packet_sanity(struct sk_buff *skb, dhd_pub_t *dhdp)
 	prhex("mac_hdr", (u8 *)mac_hdr, (u32)sizeof(struct ieee80211_hdr_3addr));
 #endif /* DHD_MON_DBG */
 	/* look for packets of interest by app space based on bssid */
-	if (memcmp(mac_hdr->addr3, cfg->art_bssid, ETH_ALEN) == 0) {
+	if ((memcmp(mac_hdr->addr3, dhdp->art_bssid, ETH_ALEN) == 0)) {
 		DHD_MON_TRACE(("bssid mached. allow packet skb->len:%d\n", len));
 		return BCME_OK;
 	}
 
 	/* unknown packets - drop */
 	DHD_MON_TRACE(("bssid mismatch. drop packet. skb->len:%d\n", len));
-	DHD_MON_TRACE(("mac_addr3:" MACF " art_bssid:" MACF "\n",
-		ETHERP_TO_MACF(mac_hdr->addr3), ETHERP_TO_MACF(cfg->art_bssid)));
+	DHD_MON_TRACE(("mac_addr3:" MACF " dhd art_bssid:" MACF "\n",
+		ETHERP_TO_MACF(mac_hdr->addr3), ETHERP_TO_MACF(dhdp->art_bssid)));
 	return BCME_ERROR;
 #else
 	return BCME_OK;
@@ -1649,6 +1726,7 @@ dhd_rx_mon_pkt(dhd_pub_t *dhdp, host_rxbuf_cmpl_t *msg, void *pkt, int ifidx)
 	PKTPUSH(dhd->pub.osh, dhd->monitor_skb, ETHER_HDR_LEN);
 
 #ifdef DHD_ART
+	dhd_art_update_rx_frame_counters(dhdp, dhd->monitor_skb);
 	dhdp->art_counters.rx_packets++;
 #endif /* DHD_ART */
 	/* WL here makes sure data is 4-byte aligned? */

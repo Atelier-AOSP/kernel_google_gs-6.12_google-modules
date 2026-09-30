@@ -22,6 +22,7 @@
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/types.h>
+#include <trace/events/gcip.h>
 
 #include <gcip/gcip-config.h>
 #include <gcip/gcip-iommu.h>
@@ -105,11 +106,13 @@ static unsigned int gcip_iommu_domain_map_sg(struct gcip_iommu_domain *domain,
 	 * as amount of the size of each segment successively.
 	 * Returns an error on failure or the total length of mapped segments on success.
 	 */
+	trace_gcip_iommu_map_sg_start(domain->dev, domain->pasid, iova, iova_len);
 #if GCIP_IOMMU_MAP_HAS_GFP
 	map_size = iommu_map_sg(domain->domain, iova, sgl, nents, prot, GFP_KERNEL);
 #else
 	map_size = iommu_map_sg(domain->domain, iova, sgl, nents, prot);
 #endif
+	trace_gcip_iommu_map_sg_end(domain->dev, domain->pasid, iova, map_size);
 	if (map_size < 0 || map_size < iova_len)
 		goto err_free_iova;
 
@@ -283,8 +286,10 @@ static int gcip_iommu_domain_space_allocator_init_mempool(struct gcip_iommu_doma
 static void gcip_iommu_domain_space_allocator_exit_mempool(struct gcip_iommu_domain_space *space)
 {
 	gcip_mem_pool_exit(&space->mem_pool.pool32);
-	if (space->mem_pool.pool64_valid)
+	if (space->mem_pool.pool64_valid) {
 		gcip_mem_pool_exit(&space->mem_pool.pool64);
+		space->mem_pool.pool64_valid = false;
+	}
 }
 
 static dma_addr_t gcip_iommu_domain_space_alloc_mempool(struct gcip_iommu_domain_space *space,
@@ -311,7 +316,7 @@ static const struct gcip_iommu_domain_space_ops mem_pool_ops = {
 	.free = gcip_iommu_domain_space_free_mempool,
 };
 
-static int gcip_iommu_domain_space_init(struct gcip_iommu_domain_space *space, struct device *dev,
+static int gcip_iommu_domain_space_init(struct gcip_iommu_domain_space *space,
 					enum gcip_iommu_domain_type space_type,
 					dma_addr_t space_daddr, size_t space_size,
 					dma_addr_t reserved_daddr, size_t reserved_size,
@@ -321,6 +326,7 @@ static int gcip_iommu_domain_space_init(struct gcip_iommu_domain_space *space, s
 		return -EINVAL;
 
 	space->space_type = space_type;
+	space->initialized = false;
 	space->base_daddr = space_daddr;
 	space->last_daddr = space_daddr + space_size - 1;
 	space->size = space_size;
@@ -340,20 +346,40 @@ static int gcip_iommu_domain_space_init(struct gcip_iommu_domain_space *space, s
 		break;
 	case GCIP_IOMMU_DOMAIN_TYPE_UNMANAGED:
 		space->ops = NULL;
-		return 0;
+		break;
 	default:
 		return -EINVAL;
 	}
 
-	return space->ops->allocator_init(space, dev);
+	return 0;
 }
 
-static void gcip_iommu_domain_space_exit(struct gcip_iommu_domain_space *space)
+int gcip_iommu_domain_space_allocator_init(struct gcip_iommu_domain *gdomain)
 {
-	if (space->space_type == GCIP_IOMMU_DOMAIN_TYPE_UNMANAGED)
+	struct gcip_iommu_domain_space *space = &gdomain->space;
+	int ret;
+
+	if (space->space_type == GCIP_IOMMU_DOMAIN_TYPE_UNMANAGED || space->initialized)
+		return 0;
+
+	ret = space->ops->allocator_init(space, gdomain->dev);
+	if (ret)
+		return ret;
+
+	space->initialized = true;
+
+	return 0;
+}
+
+void gcip_iommu_domain_space_allocator_exit(struct gcip_iommu_domain *gdomain)
+{
+	struct gcip_iommu_domain_space *space = &gdomain->space;
+
+	if (space->space_type == GCIP_IOMMU_DOMAIN_TYPE_UNMANAGED || !space->initialized)
 		return;
 
 	space->ops->allocator_exit(space);
+	space->initialized = false;
 }
 
 struct gcip_iommu_domain *gcip_iommu_domain_create(struct device *dev, struct iommu_domain *domain,
@@ -373,9 +399,10 @@ struct gcip_iommu_domain *gcip_iommu_domain_create(struct device *dev, struct io
 	gdomain->domain = domain;
 	gdomain->pasid = IOMMU_PASID_INVALID;
 
+	gdomain->attach_handle.domain = domain;
 
-	ret = gcip_iommu_domain_space_init(&gdomain->space, dev, domain_type, space_daddr,
-					   space_size, reserved_daddr, reserved_size, granule);
+	ret = gcip_iommu_domain_space_init(&gdomain->space, domain_type, space_daddr, space_size,
+					   reserved_daddr, reserved_size, granule);
 	if (ret)
 		goto err_free_gdomain;
 
@@ -389,7 +416,7 @@ err_free_gdomain:
 
 void gcip_iommu_domain_destroy(struct gcip_iommu_domain *gdomain)
 {
-	gcip_iommu_domain_space_exit(&gdomain->space);
+	gcip_iommu_domain_space_allocator_exit(gdomain);
 	devm_kfree(gdomain->dev, gdomain);
 }
 
@@ -450,14 +477,14 @@ int gcip_iommu_get_space_config(struct device *dev, dma_addr_t *space_daddr, siz
 	return 0;
 }
 
-int gcip_iommu_get_space_size(struct device *dev, size_t  *space_size_ptr)
+int gcip_iommu_get_space_size(struct device *dev, size_t *space_size_ptr)
 {
 	dma_addr_t space_daddr, reserved_daddr;
 	size_t space_size, reserved_size;
 	int ret;
 
 	ret = gcip_iommu_get_space_config(dev, &space_daddr, &space_size, &reserved_daddr,
-					   &reserved_size);
+					  &reserved_size);
 	if (ret)
 		return ret;
 
@@ -474,10 +501,12 @@ static inline void sync_sg_if_needed(struct device *dev, struct sg_table *sgt, u
 	if (GCIP_MAP_FLAGS_GET_DMA_ATTR(gcip_map_flags) & DMA_ATTR_SKIP_CPU_SYNC)
 		return;
 
+	trace_gcip_sync_sg_start(dev, sg_dma_address(sgt->sgl), for_device);
 	if (for_device)
 		dma_sync_sg_for_device(dev, sgt->sgl, sgt->orig_nents, dir);
 	else
 		dma_sync_sg_for_cpu(dev, sgt->sgl, sgt->orig_nents, dir);
+	trace_gcip_sync_sg_end(dev, sg_dma_address(sgt->sgl));
 }
 
 /* Maps @sgt to @iova. If @iova is 0, this function allocates an IOVA space internally. */
@@ -545,7 +574,7 @@ gcip_iommu_get_domain_for_dev_from_pool(struct device *dev, enum gcip_iommu_doma
 	int ret;
 
 	ret = gcip_iommu_get_space_config(dev, &space_daddr, &space_size, &reserved_daddr,
-					       &reserved_size);
+					  &reserved_size);
 	if (ret)
 		return ERR_PTR(ret);
 
@@ -557,6 +586,12 @@ gcip_iommu_get_domain_for_dev_from_pool(struct device *dev, enum gcip_iommu_doma
 					   reserved_daddr, reserved_size, granule);
 	if (IS_ERR(gdomain))
 		return gdomain;
+
+	ret = gcip_iommu_domain_space_allocator_init(gdomain);
+	if (ret) {
+		gcip_iommu_domain_destroy(gdomain);
+		return ERR_PTR(ret);
+	}
 
 	gdomain->default_domain = true;
 	gdomain->pasid = 0;
@@ -587,8 +622,8 @@ dma_addr_t gcip_iommu_alloc_iova(struct gcip_iommu_domain *domain, size_t size, 
 
 	iova = space->ops->alloc(space, ALIGN(size, space->granule), restrict_iova);
 	if (!iova)
-		dev_err(domain->dev, "%siova alloc size %zu failed",
-			restrict_iova ? "32-bit " : "", size);
+		dev_err(domain->dev, "%siova alloc size %zu failed", restrict_iova ? "32-bit " : "",
+			size);
 	return iova;
 }
 

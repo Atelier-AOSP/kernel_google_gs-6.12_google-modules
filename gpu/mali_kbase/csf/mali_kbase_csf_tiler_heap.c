@@ -525,7 +525,7 @@ static void delete_heap(struct kbase_csf_tiler_heap *heap)
 	WARN_ON(heap->chunk_count);
 	KBASE_TLSTREAM_AUX_TILER_HEAP_STATS(kctx->kbdev, kctx->id, heap->heap_id, 0, 0,
 					    heap->max_chunks, heap->chunk_size, 0,
-					    heap->target_in_flight, 0);
+					    heap->target_in_flight, 0, 0);
 
 	if (heap->buf_desc_reg) {
 		kbase_vunmap(kctx, &heap->buf_desc_map);
@@ -809,7 +809,7 @@ int kbase_csf_tiler_heap_init(struct kbase_context *const kctx, u32 const chunk_
 					    PFN_UP(heap->chunk_size * heap->max_chunks),
 					    PFN_UP(heap->chunk_size * heap->chunk_count),
 					    heap->max_chunks, heap->chunk_size, heap->chunk_count,
-					    heap->target_in_flight, 0);
+					    heap->target_in_flight, 0, buf_desc_va);
 
 #if defined(CONFIG_MALI_VECTOR_DUMP)
 	list_for_each_entry(chunk, &heap->chunks_list, link) {
@@ -1059,7 +1059,7 @@ int kbase_csf_tiler_heap_alloc_new_chunk(struct kbase_context *kctx, u64 gpu_hea
 					    PFN_UP(heap->chunk_size * heap->max_chunks),
 					    PFN_UP(heap->chunk_size * heap->chunk_count),
 					    heap->max_chunks, heap->chunk_size, heap->chunk_count,
-					    heap->target_in_flight, nr_in_flight);
+					    heap->target_in_flight, nr_in_flight, 0);
 	KBASE_TLSTREAM_TILER_HEAP_CHUNK_ALLOC(kctx->kbdev, kctx->id, heap, chunk->gpu_va);
 
 	mutex_unlock(&kctx->csf.tiler_heaps.lock);
@@ -1208,6 +1208,7 @@ static u32 delete_hoarded_chunks(struct kbase_csf_tiler_heap *heap)
 
 	if (can_read_hw_gpu_buffer_heap(heap, &chunk_gpu_va)) {
 		u64 chunk_hdr_val;
+		u64 head_chunk_gpu_va;
 		u64 *hw_hdr;
 
 		if (!chunk_gpu_va) {
@@ -1234,12 +1235,17 @@ static u32 delete_hoarded_chunks(struct kbase_csf_tiler_heap *heap)
 		WARN((chunk->region->flags & KBASE_REG_CPU_CACHED),
 		     "Cannot support CPU cached chunks without sync operations");
 		hw_hdr = chunk->map.addr;
+		head_chunk_gpu_va = chunk->gpu_va;
 
 		/* Move onto the next chunk relevant information */
 		chunk_hdr_val = *hw_hdr;
 		chunk_gpu_va = chunk_hdr_val & CHUNK_ADDR_MASK;
 
-		while (chunk_gpu_va && heap->chunk_count > HEAP_SHRINK_STOP_LIMIT) {
+		/* hw_hdr points at the head chunk header, which is rewritten after
+		 * the scan. Do not let the scan delete that head chunk first.
+		 */
+		while (chunk_gpu_va && chunk_gpu_va != head_chunk_gpu_va &&
+		       heap->chunk_count > HEAP_SHRINK_STOP_LIMIT) {
 			bool success =
 				delete_chunk_physical_pages(heap, chunk_gpu_va, &chunk_hdr_val);
 

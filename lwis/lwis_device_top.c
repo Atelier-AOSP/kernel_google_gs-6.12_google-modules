@@ -35,8 +35,7 @@
  */
 #define SUBSCRIBE_THREAD_PRIORITY 99
 
-static int lwis_top_register_io(struct lwis_device *lwis_dev, struct lwis_io_entry *entry,
-				int access_size);
+static int lwis_top_register_io(struct lwis_device *lwis_dev, struct lwis_io_entry *entry);
 static int lwis_top_close(struct lwis_device *lwis_dev);
 static struct lwis_device_subclass_operations top_vops = {
 	.register_io = lwis_top_register_io,
@@ -119,8 +118,10 @@ static struct lwis_event_subscriber_list *event_subscriber_list_create(struct lw
 {
 	struct lwis_top_device *lwis_top_dev =
 		container_of(lwis_dev, struct lwis_top_device, base_dev);
-	struct lwis_event_subscriber_list *event_subscriber_list =
-		kmalloc(sizeof(struct lwis_event_subscriber_list), GFP_ATOMIC);
+	struct lwis_event_subscriber_list *event_subscriber_list;
+	size_t list_sz = sizeof(*event_subscriber_list);
+
+	event_subscriber_list = kzalloc(list_sz, GFP_ATOMIC);
 	if (!event_subscriber_list)
 		return NULL;
 
@@ -144,41 +145,65 @@ static void subscribe_work_func(struct kthread_work *work)
 		container_of(work, struct lwis_top_device, subscribe_work);
 	struct lwis_trigger_event_info *trigger_event;
 	struct lwis_event_subscribe_info *subscribe_info;
-	struct list_head *it_sub, *it_sub_tmp;
 	struct lwis_event_subscriber_list *event_subscriber_list;
-	struct list_head *it_event_subscriber, *it_event_subscriber_tmp;
+	struct lwis_device *subscribers[16];
+	int num_subscribers;
 	unsigned long flags;
 
-	spin_lock_irqsave(&lwis_top_dev->base_dev.lock, flags);
-	list_for_each_safe(it_sub, it_sub_tmp, &lwis_top_dev->emitted_event_list_work) {
-		trigger_event = list_entry(it_sub, struct lwis_trigger_event_info, node);
+	for (;;) {
+		spin_lock_irqsave(&lwis_top_dev->base_dev.lock, flags);
+		if (list_empty(&lwis_top_dev->emitted_event_list_work)) {
+			spin_unlock_irqrestore(&lwis_top_dev->base_dev.lock, flags);
+			break;
+		}
+
+		trigger_event = list_first_entry(&lwis_top_dev->emitted_event_list_work,
+						 struct lwis_trigger_event_info, node);
 		list_del(&trigger_event->node);
+
 		event_subscriber_list = event_subscriber_list_find(&lwis_top_dev->base_dev,
 								   trigger_event->trigger_event_id);
-		if (!event_subscriber_list || list_empty(&event_subscriber_list->list)) {
+		num_subscribers = 0;
+		if (event_subscriber_list && !list_empty(&event_subscriber_list->list)) {
+			list_for_each_entry(subscribe_info, &event_subscriber_list->list,
+					    list_node) {
+				if (num_subscribers < ARRAY_SIZE(subscribers)) {
+					struct lwis_device *sub_dev =
+						subscribe_info->subscriber_dev;
+					/* Take reference to avoid UAF when lock is released */
+					get_device(sub_dev->k_dev);
+					subscribers[num_subscribers++] = sub_dev;
+				} else {
+					dev_err(lwis_top_dev->base_dev.dev,
+						"Too many subscribers for event %llx\n",
+						trigger_event->trigger_event_id);
+					break;
+				}
+			}
+		}
+		spin_unlock_irqrestore(&lwis_top_dev->base_dev.lock, flags);
+
+		if (num_subscribers > 0) {
+			int i;
+
+			for (i = 0; i < num_subscribers; i++) {
+				lwis_device_external_event_emit(
+					subscribers[i], trigger_event->trigger_event_id,
+					trigger_event->trigger_event_count,
+					trigger_event->trigger_event_timestamp,
+					trigger_event->payload, trigger_event->payload_size);
+				/* Release the reference */
+				put_device(subscribers[i]->k_dev);
+			}
+		} else {
 			dev_err(lwis_top_dev->base_dev.dev,
 				"Failed to find event subscriber list for %llx\n",
 				trigger_event->trigger_event_id);
-			kfree(trigger_event->payload);
-			kfree(trigger_event);
-			continue;
 		}
-		list_for_each_safe(it_event_subscriber, it_event_subscriber_tmp,
-				   &event_subscriber_list->list) {
-			subscribe_info = list_entry(it_event_subscriber,
-						    struct lwis_event_subscribe_info, list_node);
-			/* Notify subscriber an event is happening */
-			lwis_device_external_event_emit(subscribe_info->subscriber_dev,
-							trigger_event->trigger_event_id,
-							trigger_event->trigger_event_count,
-							trigger_event->trigger_event_timestamp,
-							trigger_event->payload,
-							trigger_event->payload_size);
-		}
+
 		kfree(trigger_event->payload);
 		kfree(trigger_event);
 	}
-	spin_unlock_irqrestore(&lwis_top_dev->base_dev.lock, flags);
 }
 
 static void lwis_top_event_notify(struct lwis_device *lwis_dev, int64_t trigger_event_id,
@@ -188,9 +213,18 @@ static void lwis_top_event_notify(struct lwis_device *lwis_dev, int64_t trigger_
 	struct lwis_top_device *lwis_top_dev =
 		container_of(lwis_dev, struct lwis_top_device, base_dev);
 	unsigned long flags;
+	struct lwis_trigger_event_info *trigger_event;
 
-	struct lwis_trigger_event_info *trigger_event =
-		kmalloc(sizeof(struct lwis_trigger_event_info), GFP_ATOMIC);
+	spin_lock_irqsave(&lwis_top_dev->base_dev.lock, flags);
+	if (!lwis_top_dev->subscription_active) {
+		spin_unlock_irqrestore(&lwis_top_dev->base_dev.lock, flags);
+		return;
+	}
+	spin_unlock_irqrestore(&lwis_top_dev->base_dev.lock, flags);
+
+	size_t trigger_event_sz = sizeof(*trigger_event);
+
+	trigger_event = kzalloc(trigger_event_sz, GFP_ATOMIC);
 	if (trigger_event == NULL)
 		return;
 
@@ -201,10 +235,19 @@ static void lwis_top_event_notify(struct lwis_device *lwis_dev, int64_t trigger_
 	trigger_event->payload_size = payload_size;
 	trigger_event->payload = NULL;
 	if (trigger_event->payload_size > 0) {
-		trigger_event->payload = kmalloc(payload_size, GFP_ATOMIC);
-		memcpy(trigger_event->payload, payload, payload_size);
+		trigger_event->payload = kmemdup(payload, payload_size, GFP_ATOMIC);
+		if (trigger_event->payload == NULL) {
+			kfree(trigger_event);
+			return;
+		}
 	}
 	spin_lock_irqsave(&lwis_top_dev->base_dev.lock, flags);
+	if (!lwis_top_dev->subscription_active) {
+		spin_unlock_irqrestore(&lwis_top_dev->base_dev.lock, flags);
+		kfree(trigger_event->payload);
+		kfree(trigger_event);
+		return;
+	}
 	list_add_tail(&trigger_event->node, &lwis_top_dev->emitted_event_list_work);
 	spin_unlock_irqrestore(&lwis_top_dev->base_dev.lock, flags);
 	/* Schedule deferred subscribed events */
@@ -221,7 +264,6 @@ static int lwis_top_event_subscribe(struct lwis_device *lwis_dev, int64_t trigge
 	struct lwis_event_subscribe_info *old_subscription;
 	struct lwis_event_subscribe_info *new_subscription;
 	struct lwis_event_subscriber_list *event_subscriber_list;
-	struct list_head *it_event_subscriber;
 	unsigned long flags;
 	int ret = 0;
 	bool has_subscriber = true;
@@ -232,6 +274,10 @@ static int lwis_top_event_subscribe(struct lwis_device *lwis_dev, int64_t trigge
 	}
 
 	spin_lock_irqsave(&lwis_top_dev->base_dev.lock, flags);
+	if (!lwis_top_dev->subscription_active) {
+		spin_unlock_irqrestore(&lwis_top_dev->base_dev.lock, flags);
+		return -ENODEV;
+	}
 	event_subscriber_list = event_subscriber_list_find_or_create(lwis_dev, trigger_event_id);
 	if (!event_subscriber_list) {
 		spin_unlock_irqrestore(&lwis_top_dev->base_dev.lock, flags);
@@ -239,9 +285,7 @@ static int lwis_top_event_subscribe(struct lwis_device *lwis_dev, int64_t trigge
 		return -EINVAL;
 	}
 
-	list_for_each(it_event_subscriber, &event_subscriber_list->list) {
-		old_subscription = list_entry(it_event_subscriber, struct lwis_event_subscribe_info,
-					      list_node);
+	list_for_each_entry(old_subscription, &event_subscriber_list->list, list_node) {
 		/* Event already registered for this device */
 		if (old_subscription->subscriber_dev->id == subscriber_device_id) {
 			spin_unlock_irqrestore(&lwis_top_dev->base_dev.lock, flags);
@@ -253,18 +297,24 @@ static int lwis_top_event_subscribe(struct lwis_device *lwis_dev, int64_t trigge
 			return 0;
 		}
 	}
-	spin_unlock_irqrestore(&lwis_top_dev->base_dev.lock, flags);
 
 	/* If the subscription does not exist in hash table, create one */
-	new_subscription = kmalloc(sizeof(struct lwis_event_subscribe_info), GFP_ATOMIC);
-	if (!new_subscription)
+	size_t subscription_sz = sizeof(*new_subscription);
+
+	new_subscription = kzalloc(subscription_sz, GFP_ATOMIC);
+	if (!new_subscription) {
+		if (list_empty(&event_subscriber_list->list)) {
+			hash_del(&event_subscriber_list->node);
+			kfree(event_subscriber_list);
+		}
+		spin_unlock_irqrestore(&lwis_top_dev->base_dev.lock, flags);
 		return -ENOMEM;
+	}
 
 	INIT_LIST_HEAD(&new_subscription->list_node);
 	new_subscription->event_id = trigger_event_id;
 	new_subscription->subscriber_dev = lwis_subscriber_dev;
 	new_subscription->trigger_dev = lwis_trigger_dev;
-	spin_lock_irqsave(&lwis_top_dev->base_dev.lock, flags);
 	list_add_tail(&new_subscription->list_node, &event_subscriber_list->list);
 	new_subscription->event_subscriber_list = event_subscriber_list;
 	spin_unlock_irqrestore(&lwis_top_dev->base_dev.lock, flags);
@@ -286,14 +336,17 @@ static int lwis_top_event_unsubscribe(struct lwis_device *lwis_dev, int64_t trig
 	struct lwis_top_device *lwis_top_dev =
 		container_of(lwis_dev, struct lwis_top_device, base_dev);
 	struct lwis_device *trigger_dev = NULL;
-	struct lwis_event_subscribe_info *subscribe_info = NULL;
+	struct lwis_event_subscribe_info *subscribe_info, *subscribe_info_tmp;
 	struct lwis_event_subscriber_list *event_subscriber_list;
-	struct list_head *it_event_subscriber, *it_event_subscriber_tmp;
 	struct lwis_trigger_event_info *pending_event, *n;
 	unsigned long flags;
 	bool has_subscriber = false;
 
 	spin_lock_irqsave(&lwis_top_dev->base_dev.lock, flags);
+	if (!lwis_top_dev->subscription_active) {
+		spin_unlock_irqrestore(&lwis_top_dev->base_dev.lock, flags);
+		return -ENODEV;
+	}
 	event_subscriber_list = event_subscriber_list_find(lwis_dev, trigger_event_id);
 	if (!event_subscriber_list || list_empty(&event_subscriber_list->list)) {
 		spin_unlock_irqrestore(&lwis_top_dev->base_dev.lock, flags);
@@ -302,10 +355,8 @@ static int lwis_top_event_unsubscribe(struct lwis_device *lwis_dev, int64_t trig
 		return -EINVAL;
 	}
 
-	list_for_each_safe(it_event_subscriber, it_event_subscriber_tmp,
-			   &event_subscriber_list->list) {
-		subscribe_info = list_entry(it_event_subscriber, struct lwis_event_subscribe_info,
-					    list_node);
+	list_for_each_entry_safe(subscribe_info, subscribe_info_tmp, &event_subscriber_list->list,
+				 list_node) {
 		if (subscribe_info->subscriber_dev->id == subscriber_device_id) {
 			dev_info(
 				lwis_dev->dev,
@@ -334,6 +385,7 @@ static int lwis_top_event_unsubscribe(struct lwis_device *lwis_dev, int64_t trig
 				return 0;
 			}
 			kfree(subscribe_info);
+			break;
 		}
 	}
 	spin_unlock_irqrestore(&lwis_top_dev->base_dev.lock, flags);
@@ -345,34 +397,34 @@ static void top_event_subscribe_init(struct lwis_top_device *lwis_top_dev)
 	hash_init(lwis_top_dev->event_subscribers);
 	INIT_LIST_HEAD(&lwis_top_dev->emitted_event_list_work);
 	kthread_init_work(&lwis_top_dev->subscribe_work, subscribe_work_func);
+	lwis_top_dev->subscription_active = true;
 }
 
 static void top_event_subscribe_clear(struct lwis_top_device *lwis_top_dev)
 {
 	struct lwis_event_subscriber_list *event_subscriber_list;
-	struct list_head *it_event_subscriber, *it_event_subscriber_tmp;
-	struct lwis_event_subscribe_info *subscribe_info;
+	struct lwis_event_subscribe_info *subscribe_info, *subscribe_info_tmp;
 	struct hlist_node *tmp;
 	struct lwis_trigger_event_info *pending_event, *n;
 	int i;
 	unsigned long flags;
+	struct list_head subscriptions_to_clear;
+
+	INIT_LIST_HEAD(&subscriptions_to_clear);
 
 	spin_lock_irqsave(&lwis_top_dev->base_dev.lock, flags);
+	lwis_top_dev->subscription_active = false;
 	/* Clean up subscription table */
 	hash_for_each_safe(lwis_top_dev->event_subscribers, i, tmp, event_subscriber_list, node) {
-		list_for_each_safe(it_event_subscriber, it_event_subscriber_tmp,
-				   &event_subscriber_list->list) {
-			subscribe_info = list_entry(it_event_subscriber,
-						    struct lwis_event_subscribe_info, list_node);
-			/* Delete the node from the hash table */
+		list_for_each_entry_safe(subscribe_info, subscribe_info_tmp,
+					 &event_subscriber_list->list, list_node) {
 			list_del(&subscribe_info->list_node);
-			if (list_empty(&subscribe_info->event_subscriber_list->list)) {
-				hash_del(&subscribe_info->event_subscriber_list->node);
-				kfree(subscribe_info->event_subscriber_list);
-			}
-			kfree(subscribe_info);
+			list_add_tail(&subscribe_info->list_node, &subscriptions_to_clear);
 		}
+		hash_del(&event_subscriber_list->node);
+		kfree(event_subscriber_list);
 	}
+	hash_init(lwis_top_dev->event_subscribers);
 
 	/* Clean up emitted event list */
 	list_for_each_entry_safe(pending_event, n, &lwis_top_dev->emitted_event_list_work, node) {
@@ -382,8 +434,20 @@ static void top_event_subscribe_clear(struct lwis_top_device *lwis_top_dev)
 	}
 	spin_unlock_irqrestore(&lwis_top_dev->base_dev.lock, flags);
 
+	list_for_each_entry_safe(subscribe_info, subscribe_info_tmp, &subscriptions_to_clear,
+				 list_node) {
+		list_del(&subscribe_info->list_node);
+		lwis_device_event_update_subscriber(subscribe_info->trigger_dev,
+						    subscribe_info->event_id, false);
+		kfree(subscribe_info);
+	}
+
 	if (lwis_top_dev->subscribe_worker_thread)
 		kthread_flush_worker(&lwis_top_dev->subscribe_worker);
+
+	spin_lock_irqsave(&lwis_top_dev->base_dev.lock, flags);
+	lwis_top_dev->subscription_active = true;
+	spin_unlock_irqrestore(&lwis_top_dev->base_dev.lock, flags);
 }
 
 static void lwis_top_event_subscribe_release(struct lwis_device *lwis_dev)
@@ -395,8 +459,7 @@ static void lwis_top_event_subscribe_release(struct lwis_device *lwis_dev)
 	top_event_subscribe_clear(lwis_top_dev);
 }
 
-static int lwis_top_register_io(struct lwis_device *lwis_dev, struct lwis_io_entry *entry,
-				int access_size)
+static int lwis_top_register_io(struct lwis_device *lwis_dev, struct lwis_io_entry *entry)
 {
 	struct lwis_top_device *top_dev = container_of(lwis_dev, struct lwis_top_device, base_dev);
 
@@ -404,7 +467,7 @@ static int lwis_top_register_io(struct lwis_device *lwis_dev, struct lwis_io_ent
 		dev_err(top_dev->base_dev.dev, "IO entry is NULL.\n");
 		return -EINVAL;
 	}
-	lwis_save_register_io_info(lwis_dev, entry, access_size);
+	lwis_save_register_io_info(lwis_dev, entry);
 
 	switch (entry->type) {
 	case LWIS_IO_ENTRY_READ:
@@ -423,7 +486,7 @@ static int lwis_top_register_io(struct lwis_device *lwis_dev, struct lwis_io_ent
 	case LWIS_IO_ENTRY_READ_BATCH:
 	case LWIS_IO_ENTRY_READ_BATCH_V2: {
 		struct lwis_io_entry_rw_batch *rw_batch;
-		size_t sum_offset_size;
+		uint64_t sum_offset_size;
 
 		rw_batch = &entry->rw_batch;
 		if (rw_batch->offset >= SCRATCH_MEMORY_SIZE ||
@@ -431,8 +494,9 @@ static int lwis_top_register_io(struct lwis_device *lwis_dev, struct lwis_io_ent
 				       &sum_offset_size) ||
 		    sum_offset_size > SCRATCH_MEMORY_SIZE) {
 			dev_err(top_dev->base_dev.dev,
-				"Read range[offset(%llu) + size_in_bytes(%zu)] exceeds scratch memory (%d)\n",
-				rw_batch->offset, rw_batch->size_in_bytes, SCRATCH_MEMORY_SIZE);
+				"Read range[offset(%llu) + size_in_bytes(%llu)] exceeds scratch memory (%d)\n",
+				rw_batch->offset, (unsigned long long)rw_batch->size_in_bytes,
+				SCRATCH_MEMORY_SIZE);
 			return -EINVAL;
 		}
 		memcpy(rw_batch->buf, &top_dev->scratch_mem[rw_batch->offset],
@@ -455,7 +519,7 @@ static int lwis_top_register_io(struct lwis_device *lwis_dev, struct lwis_io_ent
 	case LWIS_IO_ENTRY_WRITE_BATCH:
 	case LWIS_IO_ENTRY_WRITE_BATCH_V2: {
 		struct lwis_io_entry_rw_batch *rw_batch;
-		size_t sum_offset_size;
+		uint64_t sum_offset_size;
 
 		rw_batch = &entry->rw_batch;
 		if (rw_batch->offset >= SCRATCH_MEMORY_SIZE ||
@@ -463,8 +527,9 @@ static int lwis_top_register_io(struct lwis_device *lwis_dev, struct lwis_io_ent
 				       &sum_offset_size) ||
 		    sum_offset_size > SCRATCH_MEMORY_SIZE) {
 			dev_err(top_dev->base_dev.dev,
-				"Write range[offset(%llu) + size_in_bytes(%zu)] exceeds scratch memory (%d)\n",
-				rw_batch->offset, rw_batch->size_in_bytes, SCRATCH_MEMORY_SIZE);
+				"Write range[offset(%llu) + size_in_bytes(%llu)] exceeds scratch memory (%d)\n",
+				rw_batch->offset, (unsigned long long)rw_batch->size_in_bytes,
+				SCRATCH_MEMORY_SIZE);
 			return -EINVAL;
 		}
 		memcpy(&top_dev->scratch_mem[rw_batch->offset], rw_batch->buf,

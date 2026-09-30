@@ -1302,6 +1302,8 @@ static int aoc_path_put(uint32_t ep_id, uint32_t hw_id,
 
 	int enable = ucontrol->value.integer.value[0];
 	int ret;
+	bool usb_cleanup = false;
+	unsigned int usb_fe_count = 0;
 
 	ep_idx = AOC_ID_TO_INDEX(ep_id);
 	hw_idx = AOC_ID_TO_INDEX(hw_id);
@@ -1331,11 +1333,11 @@ static int aoc_path_put(uint32_t ep_id, uint32_t hw_id,
 		mutex_lock(&chip->audio_mutex);
 		aoc_audio_path_close(chip, ep_id, hw_id, port_array[hw_idx].on);
 		mutex_unlock(&chip->audio_mutex);
-		if (hw_idx == PORT_USB_RX || hw_idx == PORT_USB_TX)
-			aoc_usb_cleanup_config(chip,
-					       bitmap_weight(port_array[hw_idx].fe_put_mask,
-							     IDX_FE_MAX),
-					       hw_id & AOC_TX ? 1 : 0);
+		if (hw_idx == PORT_USB_RX || hw_idx == PORT_USB_TX) {
+			usb_cleanup = true;
+			usb_fe_count = bitmap_weight(port_array[hw_idx].fe_put_mask,
+						     IDX_FE_MAX);
+		}
 	}
 
 	mutex_unlock(&path_mutex);
@@ -1347,52 +1349,19 @@ static int aoc_path_put(uint32_t ep_id, uint32_t hw_id,
 		pr_warn("%s: ret %d fail to set mixer for ep %u hw 0x%x enable %d",
 			__func__, ret, ep_idx, hw_idx, enable);
 	}
+
+	/*
+	 * Tear down the USB offload resources only after the mixer update above.
+	 * That update runs the BE DAI shutdown (be_shutdown()), which is what
+	 * tells AoC to stop capturing (CMD_AUDIO_INPUT_AP_INPUT_STOP). AoC must
+	 * no longer be able to ring a doorbell before the secondary interrupter
+	 * and its event ring are released here.
+	 */
+	if (usb_cleanup)
+		aoc_usb_cleanup_config(chip, usb_fe_count, hw_id & AOC_TX ? 1 : 0);
+
 	return 0;
 }
-
-bool aoc_alsa_usb_capture_enabled(void)
-{
-	int i;
-
-	for (i = 0; i < ARRAY_SIZE(tx_ep_list); i++) {
-		struct snd_ctl_elem_value ucontrol;
-		int ret;
-
-		ret = aoc_path_get(tx_ep_list[i], USB_TX, NULL, &ucontrol);
-		if (ret) {
-			pr_err("%s failed ret %d\n", __func__, ret);
-			return false;
-		}
-
-		if (ucontrol.value.integer.value[0])
-			return true;
-	}
-
-	return false;
-}
-EXPORT_SYMBOL_GPL(aoc_alsa_usb_capture_enabled);
-
-bool aoc_alsa_usb_playback_enabled(void)
-{
-	int i;
-
-	for (i = 0; i < ARRAY_SIZE(rx_ep_list); i++) {
-		struct snd_ctl_elem_value ucontrol;
-		int ret;
-
-		ret = aoc_path_get(rx_ep_list[i], USB_RX, NULL, &ucontrol);
-		if (ret) {
-			pr_err("%s failed ret %d\n", __func__, ret);
-			return false;
-		}
-
-		if (ucontrol.value.integer.value[0])
-			return true;
-	}
-
-	return false;
-}
-EXPORT_SYMBOL_GPL(aoc_alsa_usb_playback_enabled);
 
 bool aoc_alsa_dp_playback_enabled(void)
 {

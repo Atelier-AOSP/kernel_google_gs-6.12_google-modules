@@ -103,7 +103,7 @@ static DEFINE_SPINLOCK(noti_list_lock);
 #define DHD_RTT_MEM DHD_LOG_MEM
 #define DHD_RTT_ERR DHD_ERROR
 
-#define FTM_IOC_BUFSZ  2048	/* ioc buffsize for our module (> BCM_XTLV_HDR_SIZE) */
+
 #define FTM_AVAIL_MAX_SLOTS		32
 #define FTM_MAX_CONFIGS 10
 #define FTM_MAX_PARAMS 25
@@ -136,9 +136,6 @@ static DEFINE_SPINLOCK(noti_list_lock);
 /* CUR ETH became obsolete with this major version onwards */
 #define RTT_IOV_CUR_ETH_OBSOLETE 12
 
-/* minimum WLC API version supporting 11AZ */
-#define FTM_11AZ_MIN_WLC_API 16
-
 /*
  * Parallel RTT Sessions are supported
  * with this major and minor verion onwards
@@ -162,27 +159,12 @@ struct rtt_noti_callback {
 	dhd_rtt_compl_noti_fn noti_fn;
 };
 
-/* bitmask indicating which command groups; */
-typedef enum {
-	FTM_SUBCMD_FLAG_METHOD	= 0x01,	/* FTM method command */
-	FTM_SUBCMD_FLAG_SESSION = 0x02,	/* FTM session command */
-	FTM_SUBCMD_FLAG_ALL = FTM_SUBCMD_FLAG_METHOD | FTM_SUBCMD_FLAG_SESSION
-} ftm_subcmd_flag_t;
-
 /* proxd ftm config-category definition */
 typedef enum {
 	FTM_CONFIG_CAT_GENERAL = 1,	/* generial configuration */
 	FTM_CONFIG_CAT_OPTIONS = 2,	/* 'config options' */
 	FTM_CONFIG_CAT_AVAIL = 3,	/* 'config avail' */
 } ftm_config_category_t;
-
-typedef struct ftm_subcmd_info {
-	int16				version;    /* FTM version (optional) */
-	char				*name;		/* cmd-name string as cmdline input */
-	wl_proxd_cmd_t		cmdid;		/* cmd-id */
-	bcm_xtlv_unpack_cbfn_t *handler;  /* cmd response handler (optional) */
-	ftm_subcmd_flag_t	cmdflag; /* CMD flag (optional)  */
-} ftm_subcmd_info_t;
 
 typedef struct ftm_config_options_info {
 	uint32 flags;				/* wl_proxd_flags_t/wl_proxd_session_flags_t */
@@ -213,21 +195,12 @@ typedef struct ftm_config_param_info {
 *   This is used to map an id (can be cmd-id, tlv-id, ....) to a text-string
 *   for debug-display or cmd-log-display
 */
-typedef struct ftm_strmap_entry {
-	int32		id;
-	char		*text;
-} ftm_strmap_entry_t;
 
 typedef struct ftm_status_map_host_entry {
 	wl_proxd_status_t proxd_status;
 	rtt_reason_t rtt_reason;
 } ftm_status_map_host_entry_t;
 
-typedef struct rtt_event_data_info {
-	wl_proxd_ftm_session_status_t *session_status;
-	rtt_mc_az_result_t *rtt_result;
-	bcm_xtlv_t *tlv;
-} rtt_event_data_info_t;
 
 static uint16
 rtt_result_ver(uint16 tlvid, const uint8 *p_data);
@@ -285,9 +258,6 @@ static int dhd_rtt_mc_az_ftm_config(dhd_pub_t *dhd, wl_proxd_session_id_t sessio
 #ifdef WL_NAN
 static void dhd_rtt_trigger_pending_targets_on_session_end(dhd_pub_t *dhd);
 #endif /* WL_NAN */
-#ifdef DHD_RTT_USE_FTM_RANGE
-static int dhd_rtt_stop_ranging(dhd_pub_t *dhd);
-#endif /* DHD_RTT_USE_FTM_RANGE */
 #endif /* WL_CFG80211 */
 static const int burst_duration_idx[]  = {0, 0, 1, 2, 4, 8, 16, 32, 64, 128, 0, 0};
 
@@ -319,31 +289,6 @@ static const ftm_status_map_host_entry_t ftm_status_map_info[] = {
 	{WL_PROXD_E_OK, RTT_STATUS_SUCCESS}
 };
 
-static const ftm_strmap_entry_t ftm_event_type_loginfo[] = {
-	/* wl_proxd_event_type_t,		text-string */
-	{ WL_PROXD_EVENT_NONE,			"none" },
-	{ WL_PROXD_EVENT_SESSION_CREATE,	"session create" },
-	{ WL_PROXD_EVENT_SESSION_START,		"session start" },
-	{ WL_PROXD_EVENT_FTM_REQ,		"FTM req" },
-	{ WL_PROXD_EVENT_BURST_START,		"burst start" },
-	{ WL_PROXD_EVENT_BURST_END,		"burst end" },
-	{ WL_PROXD_EVENT_SESSION_END,		"session end" },
-	{ WL_PROXD_EVENT_SESSION_RESTART,	"session restart" },
-	{ WL_PROXD_EVENT_BURST_RESCHED,		"burst rescheduled" },
-	{ WL_PROXD_EVENT_SESSION_DESTROY,	"session destroy" },
-	{ WL_PROXD_EVENT_RANGE_REQ,		"range request" },
-	{ WL_PROXD_EVENT_FTM_FRAME,		"FTM frame" },
-	{ WL_PROXD_EVENT_DELAY,			"delay" },
-	{ WL_PROXD_EVENT_VS_INITIATOR_RPT,	"initiator-report " }, /* rx initiator-rpt */
-	{ WL_PROXD_EVENT_RANGING,		"ranging " },
-#ifdef WL_RTT_LCI
-	{ WL_PROXD_EVENT_LCI_MEAS_REP,		"lci report" },
-	{ WL_PROXD_EVENT_CIVIC_MEAS_REP,	"civic report" },
-#endif /* WL_RTT_LCI */
-	{ WL_PROXD_EVENT_COLLECT,		"collect" },
-	{ WL_PROXD_EVENT_MF_STATS,		"mf_stats" },
-	{ WL_PROXD_EVENT_START_WAIT,		"start-wait"}
-};
 
 /*
 * session-state --> text string mapping
@@ -704,7 +649,7 @@ ftm_tmu_value_to_logstr(wl_proxd_tmu_t tmu)
 		&ftm_tmu_value_loginfo[0], ARRAYSIZE(ftm_tmu_value_loginfo));
 }
 
-static const ftm_strmap_entry_t*
+const ftm_strmap_entry_t*
 ftm_get_event_type_loginfo(wl_proxd_event_type_t	event_type)
 {
 	/* look up 'event-type' from a predefined table  */
@@ -761,7 +706,7 @@ exit:
 	return status;
 }
 
-static wl_proxd_iov_t *
+wl_proxd_iov_t *
 rtt_alloc_getset_buf(dhd_pub_t *dhd, wl_proxd_method_t method, wl_proxd_session_id_t session_id,
 	wl_proxd_cmd_t cmdid, uint16 tlvs_bufsize, uint16 *p_out_bufsize,
 	uint8 ftm_type)
@@ -772,7 +717,7 @@ rtt_alloc_getset_buf(dhd_pub_t *dhd, wl_proxd_method_t method, wl_proxd_session_
 
 	*p_out_bufsize = 0;	/* init */
 	/* calculate the whole buffer size, including one reserve-tlv entry in the header */
-	proxd_iovsize = sizeof(wl_proxd_iov_t) + tlvs_bufsize;
+	proxd_iovsize = sizeof(wl_proxd_iov_t) + sizeof(wl_proxd_tlv_t) + tlvs_bufsize;
 
 	p_proxd_iov = (wl_proxd_iov_t *)MALLOCZ(dhd->osh, proxd_iovsize);
 	if (p_proxd_iov == NULL) {
@@ -1134,7 +1079,7 @@ rtt_prhex(const char *msg, const uint8 *buf, uint nbytes)
 		DHD_RTT(("%s\n", line));
 }
 
-static int
+int
 rtt_unpack_xtlv_cbfn(void *ctx, const uint8 *p_data, uint16 tlvid, uint16 len)
 {
 	int ret = BCME_OK;
@@ -1292,6 +1237,16 @@ rtt_unpack_xtlv_cbfn(void *ctx, const uint8 *p_data, uint16 tlvid, uint16 len)
 		DHD_RTT(("WL_FTM_TLV_ID_AZ_RTT_RESULT_V3 \n"));
 		dhd_rtt_convert_az_results_to_host_v3(rtt_result, p_data, tlvid, len);
 		break;
+#ifdef WL_PMSR
+	case WL_FTM_TLV_ID_PMSR_RESULT_V1:
+		DHD_RTT(("WL_FTM_TLV_ID_PMSR_RESULT_V1 \n"));
+		if (p_data == NULL) {
+			WL_DBG(("P-data null\n"));
+			return BCME_ERROR;
+		}
+		rtt_event_data_info->pmsr_result = (wl_ftm_pmsr_result_v1_t *)p_data;
+		break;
+#endif /* WL_PMSR */
 #endif /* FTM */
 	default:
 		DHD_RTT_ERR(("> Unsupported TLV ID %d\n", tlvid));
@@ -1434,7 +1389,7 @@ rtt_handle_config_general(wl_proxd_session_id_t session_id, wl_proxd_tlv_t **p_t
 	return ret;
 }
 
-static int
+int
 dhd_rtt_ftm_enable(dhd_pub_t *dhd, bool enable)
 {
 	ftm_subcmd_info_t subcmd_info;
@@ -1811,6 +1766,10 @@ dhd_rtt_nan_start_session(dhd_pub_t *dhd, rtt_mc_az_target_info_t *rtt_target)
 	struct bcm_cfg80211 *cfg = wiphy_priv(wiphy);
 	nan_ranging_inst_t *ranging_inst = NULL;
 	rtt_status_info_t *rtt_status = GET_RTTSTATE(dhd);
+	ftm_config_param_info_t ftm_params[FTM_MAX_PARAMS];
+	int ftm_param_cnt = 0;
+
+	memset(ftm_params, 0, sizeof(ftm_params));
 
 	NAN_MUTEX_LOCK();
 
@@ -1845,6 +1804,13 @@ dhd_rtt_nan_start_session(dhd_pub_t *dhd, rtt_mc_az_target_info_t *rtt_target)
 	if (!ranging_inst) {
 		err = BCME_NORESOURCE;
 		goto exit;
+	}
+
+	/* apply event mask */
+	if (dhd->wlc_ver_major < FTM_11AZ_MIN_WLC_API) {
+		dhd_rtt_set_ftm_config_param(ftm_params, &ftm_param_cnt, rtt_target,
+			WL_PROXD_TLV_ID_EVENT_MASK);
+		dhd_rtt_ftm_config(dhd, 0, NULL, 0, ftm_params, ftm_param_cnt, RTT_TWO_WAY_MC);
 	}
 
 	DHD_RTT(("Trigger nan based range request\n"));
@@ -3112,7 +3078,6 @@ dhd_rtt_timeout(dhd_pub_t *dhd)
 	rtt_status_info_t *rtt_status;
 #ifndef DHD_DUMP_ON_RTT_TIMEOUT
 	rtt_mc_az_target_info_t *rtt_target = NULL;
-	rtt_mc_az_target_info_t *rtt_target_info = NULL;
 #ifdef WL_NAN
 	int8 idx;
 	nan_ranging_inst_t *ranging_inst = NULL;
@@ -3188,20 +3153,7 @@ dhd_rtt_timeout(dhd_pub_t *dhd)
 	} else
 #endif /* WL_NAN */
 	{
-		/* Cancel RTT for target and proceed to next target */
-		rtt_target_info = rtt_status->rtt_config.target_info;
-		if ((!rtt_target_info) ||
-				(rtt_status->cur_idx >= rtt_status->rtt_config.rtt_target_cnt)) {
-			goto exit;
-		}
-		rtt_target = &rtt_target_info[rtt_status->cur_idx];
-		WL_ERR(("Proxd timer expired for Target: "MACDBG" \n",
-			MAC2STRDBG(&rtt_target->cmn_tgt_info.addr)));
-		/* For Legacy RTT */
-		dhd_rtt_delete_session(dhd, FTM_DEFAULT_SESSION);
-		dhd_rtt_create_failure_result(rtt_status, &rtt_target->cmn_tgt_info.addr,
-			RTT_STATUS_FAIL_TM_TIMEOUT);
-		dhd_rtt_handle_rtt_session_end(dhd);
+		dhd_rtt_abort_legacy_ranging(dhd);
 	}
 #endif /* DHD_DUMP_ON_RTT_TIMEOUT */
 exit:
@@ -3232,6 +3184,43 @@ dhd_rtt_timeout_work(struct work_struct *work)
 	mutex_lock(&rtt_status->rtt_mutex);
 	(void) dhd_rtt_timeout(dhd);
 	mutex_unlock(&rtt_status->rtt_mutex);
+}
+
+void
+dhd_rtt_abort_legacy_ranging(dhd_pub_t *dhd)
+{
+	rtt_status_info_t *rtt_status;
+	rtt_mc_az_target_info_t *rtt_target = NULL;
+	rtt_mc_az_target_info_t *rtt_target_info = NULL;
+	int8 idx = 0;
+
+	rtt_status = GET_RTTSTATE(dhd);
+	if (!rtt_status) {
+		DHD_RTT_ERR(("abort requested but no RTT status\n"));
+		return;
+	}
+
+	if (RTT_IS_STOPPED(rtt_status)) {
+		DHD_RTT_ERR(("abort requested but no RTT request\n"));
+	}
+
+	rtt_target_info = rtt_status->rtt_config.target_info;
+	if ((!rtt_target_info) ||
+			(rtt_status->cur_idx >= rtt_status->rtt_config.rtt_target_cnt)) {
+			return;
+	}
+	for (idx = 0; idx < rtt_status->rtt_config.rtt_target_cnt; idx++) {
+		if (!dhd_rtt_get_report_header(rtt_status, NULL,
+			&rtt_status->rtt_config.target_info[idx].cmn_tgt_info.addr)) {
+			rtt_target = &rtt_target_info[idx];
+			WL_ERR(("abort existing ranging for target: "MACDBG"\n",
+				MAC2STRDBG(&rtt_target->cmn_tgt_info.addr)));
+			dhd_rtt_create_failure_result(rtt_status,
+				&rtt_target->cmn_tgt_info.addr,
+				RTT_STATUS_FAIL_TM_TIMEOUT);
+		}
+	}
+	dhd_rtt_handle_rtt_session_end(dhd);
 }
 
 static void
@@ -3872,6 +3861,13 @@ dhd_rtt_mc_az_config_sta_rtt(dhd_pub_t *dhd, struct net_device *dev,
 	int err = BCME_OK;
 	uint8 err_at = 0;
 	u8 ioctl_buf[WLC_IOCTL_SMLEN];
+	wl_wlc_version_t wlc_ver = {0};
+
+	err = dhd_iovar(dhd, 0, "wlc_ver", NULL, 0, (char *)(&wlc_ver), sizeof(wlc_ver), FALSE);
+	if (err != BCME_OK) {
+		DHD_ERROR(("%s: wlc_ver failed, retcode = %d\n", __FUNCTION__, err));
+		goto exit;
+	}
 
 	ftm_configs = MALLOCZ(dhd->osh, sizeof(ftm_config_options_info_t) * FTM_MAX_CONFIGS);
 	if (!ftm_configs) {
@@ -4043,7 +4039,12 @@ dhd_rtt_mc_az_config_sta_rtt(dhd_pub_t *dhd, struct net_device *dev,
 			pp_config.passphrase_len =
 				rtt_target->u.az_tgt_info.sec_info.passphrase_len;
 			pp_config.bssid = (uint8 *)&rtt_target->cmn_tgt_info.addr;
-
+#ifdef DHD_RTT_USE_SEPARATE_PASSPHRASE_DB
+			/* Flag to indicate separate passsphrase_db for ranging */
+			if (wlc_ver.wlc_ver_major >= FTM_SEPARATE_PASSPHRASE_DB_MIN_WLC_VER) {
+				pp_config.flags = WSEC_SAE_PASSPHRASE_FTM;
+			}
+#endif /* DHD_RTT_USE_SEPARATE_PASSPHRASE_DB */
 			err = wl_cfg80211_config_passphrase(cfg, dev, &pp_config);
 			if (err != BCME_OK) {
 				err_at = 2;
@@ -4070,7 +4071,7 @@ exit:
 
 #ifdef DHD_RTT_USE_FTM_RANGE
 
-static int
+int
 dhd_rtt_stop_ranging(dhd_pub_t *dhd)
 {
 	ftm_subcmd_info_t subcmd_info;
@@ -4150,7 +4151,8 @@ dhd_rtt_start_ranging(dhd_pub_t *dhd, rtt_config_params_t *config)
 
 	for (i = 0; i < config->rtt_target_cnt; i++) {
 		if (config->target_info[i].cmn_tgt_info.sid != 0) {
-			ranging_sids->ids[i] = config->target_info[i].cmn_tgt_info.sid;
+			ranging_sids->ids[valid_target_cnt] =
+				config->target_info[i].cmn_tgt_info.sid;
 			valid_target_cnt++;
 		}
 	}
@@ -4238,6 +4240,8 @@ dhd_rtt_start_for_targets(dhd_pub_t *dhd, rtt_status_info_t *rtt_status,
 					dhd_rtt_create_failure_result(rtt_status,
 						&rtt_target->cmn_tgt_info.addr,
 						RTT_STATUS_FAILURE);
+					dhd_rtt_delete_session(dhd,
+						rtt_target->cmn_tgt_info.sid);
 					rtt_target->cmn_tgt_info.sid = 0;
 					continue;
 				}
@@ -5706,12 +5710,20 @@ dhd_rtt_handle_rtt_session_end(dhd_pub_t *dhd)
 		if (rtt_config->target_list_mode == RNG_TARGET_LIST_MODE_LEGACY) {
 			for (i = 0; i < rtt_config->rtt_target_cnt; i++) {
 				rtt_target = &rtt_status->rtt_config.target_info[i];
+				if (rtt_target->cmn_tgt_info.sid == 0) {
+					continue;
+				}
 #ifdef WL_RTT_LCI
 				dhd_rtt_target_cleanup_lci_lcr(dhd, rtt_target);
 #endif
 				dhd_rtt_delete_session(dhd, rtt_target->cmn_tgt_info.sid);
 			}
-			dhd_rtt_ftm_enable(dhd, FALSE);
+#ifdef WL_PMSR
+			if (cfg->pd_wdev == NULL)
+#endif /* WL_PMSR */
+			{
+				dhd_rtt_ftm_enable(dhd, FALSE);
+			}
 		}
 		rtt_config->rtt_target_cnt = 0;
 		(void)memset_s(rtt_config->target_info, TARGET_INFO_SIZE(RTT_MAX_TARGET_CNT),
@@ -5754,6 +5766,26 @@ dhd_rtt_handle_rtt_session_end(dhd_pub_t *dhd)
 #endif /* WL_CFG80211 */
 
 #ifdef WL_CFG80211
+static rtt_mc_az_target_info_t*
+dhd_rtt_get_target_info_for_peer(dhd_pub_t *dhd, rtt_status_info_t *rtt_status,
+	struct ether_addr *addr)
+{
+	struct ether_addr *tgt_info_addr;
+	rtt_mc_az_target_info_t *target_info = NULL;
+	int8 idx;
+
+	for (idx = rtt_status->start_idx; idx < rtt_status->rtt_config.rtt_target_cnt; idx++) {
+		tgt_info_addr = &rtt_status->rtt_config.target_info[idx].cmn_tgt_info.addr;
+		if (!eacmp(tgt_info_addr, addr)) {
+			/* Match found */
+			target_info = &rtt_status->rtt_config.target_info[idx];
+			break;
+		}
+	}
+
+	return target_info;
+}
+
 static int
 dhd_rtt_create_failure_result(rtt_status_info_t *rtt_status,
 	struct ether_addr *addr, rtt_reason_t report_status)
@@ -5770,8 +5802,13 @@ dhd_rtt_create_failure_result(rtt_status_info_t *rtt_status,
 		ret = -ENOMEM;
 		goto exit;
 	}
-
-	rtt_target_info = &rtt_status->rtt_config.target_info[rtt_status->cur_idx];
+	rtt_target_info = dhd_rtt_get_target_info_for_peer(rtt_status->dhd, rtt_status, addr);
+	if (!rtt_target_info) {
+		ret = BCME_NOTFOUND;
+		MFREE(rtt_status->dhd->osh, rtt_results_header, sizeof(rtt_results_header_t));
+		DHD_RTT(("target info for peer "MACF" not found \n", ETHERP_TO_MACF(addr)));
+		goto exit;
+	}
 	/* Initialize the head of list for rtt result */
 	INIT_LIST_HEAD(&rtt_results_header->result_list);
 	/* same src and dest len */
@@ -6411,15 +6448,12 @@ dhd_rtt_event_handler(dhd_pub_t *dhd, wl_event_msg_t *event, void *event_data)
 		}
 	}
 
-	/* check current target_mac and event_mac are matching */
-	target = &rtt_status->rtt_config.target_info[rtt_status->cur_idx];
-	if (memcmp(&target->cmn_tgt_info.addr, &event->addr, ETHER_ADDR_LEN)) {
-		DHD_RTT(("Ignore Proxd event for the unexpected peer "MACDBG
-			" expected peer "MACDBG"\n", MAC2STRDBG(&event->addr),
-			MAC2STRDBG(&target->cmn_tgt_info.addr)));
+	target = dhd_rtt_get_target_info_for_peer(dhd, rtt_status, &event->addr);
+	if (!target) {
+		DHD_RTT(("Ignore Proxd event for the unexpected peer "MACDBG" \n",
+			MAC2STRDBG(&event->addr)));
 		goto exit;
 	}
-
 #endif /* WL_CFG80211 */
 
 #ifdef WL_CFG80211

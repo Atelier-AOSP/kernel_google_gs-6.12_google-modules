@@ -28,13 +28,11 @@
 /* Mailbox request timeout time in milliseconds. */
 #define FWTP_MBA_REQ_TIMEOUT_MS 3000
 
-/* Size of tracepoint decode buffer. */
-#define FWTP_CPM_DECODE_BUFFER_SIZE 128
-
 /* Set of FWTP devices. */
 enum fwtp_cpm_dev_id_t {
 	FWTP_CPM_DEV_ID_CPM = 0,
 	FWTP_CPM_DEV_ID_CAP,
+	FWTP_CPM_DEV_ID_VFA,
 	FWTP_CPM_DEV_NUM
 };
 
@@ -50,10 +48,8 @@ enum fwtp_cpm_dev_id_t {
  * @dma_size: Size of DMA memory.
  * @dma_base: Base address of DMA memory.
  * @dma_base_phys: Physical base address of DMA memory.
- * @memio_ring_list: List of tracepoint rings with mem I/O access.
  * @ring_notify_work: Work item for tracepoint ring notifications.
  * @debugfs_root: Root debugfs directory of device.
- * @decode_buffer: Buffer used for decoding tracepoints.
  */
 struct fwtp_cpm_dev {
 	struct device *dev;
@@ -64,10 +60,8 @@ struct fwtp_cpm_dev {
 	size_t dma_size;
 	void *dma_base;
 	dma_addr_t dma_base_phys;
-	struct tracepoint_ring memio_ring_list[FWTP_CPM_DEV_NUM];
 	struct work_struct ring_notify_work;
 	struct dentry *debugfs_root;
-	uint8_t decode_buffer[FWTP_CPM_DECODE_BUFFER_SIZE];
 };
 
 /**
@@ -100,27 +94,33 @@ enum tracepoint_request_t {
 	TRACEPOINT_REQUEST_ERROR,
 	TRACEPOINT_REQUEST_DRAM,
 	TRACEPOINT_REQUEST_CAP_DRAM,
+	TRACEPOINT_REQUEST_VFA_DRAM,
 	NUM_TRACEPOINT_REQUESTS
 };
 
 /* Set of CPM string tables. */
 enum cpm_string_table_num_t {
 	CPM_STRING_TABLE_CPM = 0,
-	CPM_STRING_TABLE_CAP = 1
+	CPM_STRING_TABLE_CAP,
+	CPM_STRING_TABLE_VFA
 };
 
-/*******************************************************************************
- * Globals.
- ******************************************************************************/
-
-/* CPM FWTP device to use with ftrace. */
-struct fwtp_cpm_dev *ftrace_fwtp_cpm_dev;
+/**
+ * fwtp_cpm_decoders - List of CPM FWTP tracepoint decoders configurations.
+ *
+ * @clients: Array of tracepoint clients.
+ * @size: Number of elements in the clients array.
+ */
+static const struct {
+	struct client_tracepoint **clients;
+	const size_t *size;
+} fwtp_cpm_decoders[FWTP_CPM_DEV_NUM] = {};
 
 /*******************************************************************************
  * Internal prototypes.
  ******************************************************************************/
 
-static int fwtp_cpm_remove(struct platform_device *pdev);
+static void fwtp_cpm_remove(struct platform_device *pdev);
 
 /*******************************************************************************
  * Internal functions.
@@ -134,19 +134,11 @@ static int fwtp_cpm_remove(struct platform_device *pdev);
  */
 static int fwtp_cpm_subscribe(struct fwtp_dev *fwtp_dev, bool subscribe)
 {
-	struct fwtp_msg_ring_subscribe msg_subscribe;
-	uint16_t rx_msg_data_size;
 	fwtp_error_code_t err;
 
-	/* Subscribe or unsubscribe to the tracepoint ring. */
-	msg_subscribe.base.type = kFwtpMsgTypeRingSubscribe;
-	msg_subscribe.ring_num = fwtp_dev->fwtp_ipc_client.ring_num;
-	msg_subscribe.start = (subscribe ? 1 : 0);
-	msg_subscribe.notify_byte_count = FWTP_CPM_NOTIFY_BYTE_COUNT;
-	err = fwtp_dev->fwtp_ipc_client.fwtp_if
-		      .send_message(&(fwtp_dev->fwtp_ipc_client.fwtp_if),
-				    &msg_subscribe, sizeof(msg_subscribe),
-				    sizeof(msg_subscribe), &rx_msg_data_size);
+	/* Subscribe or unsubscribe to the tracepoint rings. */
+	err = fwtp_ipc_client_subscribe(&(fwtp_dev->fwtp_ipc_client), subscribe,
+					fwtp_dev->notify_byte_count);
 	if (err != kFwtpOk)
 		return -EIO;
 
@@ -273,15 +265,14 @@ static fwtp_error_code_t fwtp_cpm_send_message(struct fwtp_if *fwtp_if,
  * @str: Tracepoint title string.
  * @data_items: Tracepoint data items.
  */
-static void
-fwtp_cpm_printer_post_process(struct fwtp_printer_ctx *printer_ctx,
-			      unsigned int type, u64 timestamp, u32 str_id,
-			      const char *str,
-			      struct fwtp_data_item_list *data_items)
+static void fwtp_cpm_printer_post_process(
+	struct fwtp_printer_ctx *printer_ctx, unsigned int type, u64 timestamp,
+	u32 str_id, const char *str, struct fwtp_data_item_list *data_items)
 {
 	uint8_t *p_starting_next_data_item;
 	u32 data;
 	int data_item_size;
+	u64 boottime_timestamp;
 
 	/*
 	 * Pass the tracepoint string and data item to the CPM tracepoint
@@ -291,8 +282,11 @@ fwtp_cpm_printer_post_process(struct fwtp_printer_ctx *printer_ctx,
 	data = 0;
 	data_item_size =
 		fwtp_get_next_data_item(data_items, &data, sizeof(data));
-	if (data_item_size > 0)
-		cpm_tracepoint_decode(str_id, data, timestamp);
+	if (data_item_size > 0) {
+		boottime_timestamp = fwtp_dev_get_boottime_timestamp(
+			timestamp, printer_ctx->timestamp_hz);
+		cpm_tracepoint_decode(str_id, data, boottime_timestamp);
+	}
 	data_items->p_next_data_item = p_starting_next_data_item;
 
 	/* Continue post-processing the tracepoint. */
@@ -316,6 +310,7 @@ static void fwtp_cpm_handle_ring_notify_work(struct work_struct *work)
 	for (i = 0; i < FWTP_CPM_DEV_NUM; i++) {
 		struct fwtp_dev *fwtp_dev = &(fwtp_cpm_dev->fwtp_dev_list[i]);
 		struct fwtp_printer_ctx *printer_ctx = &(fwtp_dev->printer_ctx);
+		uint8_t decode_buffer[FWTP_DECODE_BUFFER_SIZE];
 
 		/*
 		 * Initialize the printer context for use with the FWTP IPC
@@ -330,10 +325,11 @@ static void fwtp_cpm_handle_ring_notify_work(struct work_struct *work)
 		 * may issue unaligned reads which are not allowed for CPM
 		 * memory.
 		 */
-		fwtp_print_ring_entries_with_decode_buffer(
-			printer_ctx, &(fwtp_cpm_dev->memio_ring_list[i]), 0,
-			fwtp_cpm_dev->decode_buffer,
-			sizeof(fwtp_cpm_dev->decode_buffer));
+		if (fwtp_dev->memio_ring) {
+			fwtp_print_ring_entries_with_decode_buffer(
+				printer_ctx, fwtp_dev->memio_ring, 0,
+				decode_buffer, sizeof(decode_buffer));
+		}
 	}
 }
 
@@ -355,11 +351,15 @@ static void fwtp_cpm_handle_ring_notify(struct fwtp_cpm_dev *fwtp_cpm_dev,
 	struct fwtp_msg_ring_notify *ring_notify =
 		container_of(msg_base, struct fwtp_msg_ring_notify, base);
 	for (i = 0; i < FWTP_CPM_DEV_NUM; i++) {
+		struct fwtp_dev *fwtp_dev = &fwtp_cpm_dev->fwtp_dev_list[i];
 		struct fwtp_ipc_client *fwtp_ipc_client =
-			&(fwtp_cpm_dev->fwtp_dev_list[i].fwtp_ipc_client);
-		if (ring_notify->ring_num == fwtp_ipc_client->ring_num) {
-			fwtp_cpm_dev->memio_ring_list[i].tail_offset =
-				ring_notify->tail_offset;
+			&(fwtp_dev->fwtp_ipc_client);
+
+		if (ring_notify->ring_num ==
+		    fwtp_ipc_client->client_ring_list[0].ring_num) {
+			if (fwtp_dev->memio_ring)
+				fwtp_dev->memio_ring->tail_offset =
+					ring_notify->tail_offset;
 			break;
 		}
 	}
@@ -415,16 +415,20 @@ static int fwtp_cpm_debugfs_write_subscribe(void *data, u64 val)
 	struct fwtp_ipc_client *fwtp_ipc_client;
 	const bool enable = (val != 0);
 
+	/* Enable or disable tracepoint decoding. */
+	if (fwtp_dev->decoder)
+		fwtp_decoder_enable(fwtp_dev->decoder, fwtp_dev, enable);
+
 	/* Initialize or exit CPM tracepoint decoder callbacks. */
 	if (fwtp_dev->printer_ctx.post_process ==
 	    fwtp_cpm_printer_post_process) {
 		if (enable) {
 			/* Initialize tracepoint decoder clients. */
 			fwtp_ipc_client = &(fwtp_dev->fwtp_ipc_client);
-			client_init_callbacks(fwtp_ipc_client->string_table,
-					      fwtp_ipc_client->string_table_size,
-					      fwtp_ipc_client
-						      ->string_table_offset);
+			client_init_callbacks(
+				fwtp_ipc_client->string_table,
+				fwtp_ipc_client->string_table_size,
+				fwtp_ipc_client->string_table_offset);
 		} else {
 			client_exit_callbacks();
 		}
@@ -546,18 +550,18 @@ static int fwtp_cpm_init_dev(struct fwtp_cpm_dev *fwtp_cpm_dev,
 			     int ring_num, int string_table_num)
 {
 	struct fwtp_dev *fwtp_dev;
-	struct tracepoint_ring *memio_ring;
 	struct dentry *root_subdev_debugfs;
+	struct dentry *dentry;
 	int ret;
 
 	/* Create the root sub-device debugfs directory. */
 	root_subdev_debugfs =
 		debugfs_create_dir(tracepoint_name, fwtp_cpm_dev->debugfs_root);
-	if (!root_subdev_debugfs) {
+	if (IS_ERR(root_subdev_debugfs)) {
 		dev_err(fwtp_cpm_dev->dev,
 			"Failed to create a debugfs directory for \"%s\".\n",
 			tracepoint_name);
-		return -ENOENT;
+		return PTR_ERR(root_subdev_debugfs);
 	}
 
 	/* Configure and initialize the FWTP sub-device. */
@@ -566,10 +570,14 @@ static int fwtp_cpm_init_dev(struct fwtp_cpm_dev *fwtp_cpm_dev,
 	fwtp_dev->root_debugfs = root_subdev_debugfs;
 	fwtp_dev->fwtp_ipc_client.fwtp_if.send_message = fwtp_cpm_send_message;
 	fwtp_dev->fwtp_ipc_client.fwtp_if.send_message_ctx = fwtp_cpm_dev;
-	fwtp_dev->fwtp_ipc_client.ring_num = ring_num;
+	fwtp_dev->fwtp_ipc_client.client_ring_list[0].ring_num = ring_num;
+	fwtp_dev->fwtp_ipc_client.client_ring_count = 1;
 	fwtp_dev->fwtp_ipc_client.string_table_num = string_table_num;
 	fwtp_dev->printer_ctx.name = tracepoint_name;
 	fwtp_dev->ftrace_enabled = true;
+	fwtp_dev->notify_byte_count = FWTP_CPM_NOTIFY_BYTE_COUNT;
+	fwtp_dev->add_tracepoint_ring_num =
+		dev_num == FWTP_CPM_DEV_ID_CPM ? FWTP_RING_NUM_ALL : ring_num;
 	ret = fwtp_dev_init(fwtp_dev);
 	if (ret) {
 		dev_err(fwtp_dev->dev,
@@ -579,10 +587,15 @@ static int fwtp_cpm_init_dev(struct fwtp_cpm_dev *fwtp_cpm_dev,
 	}
 
 	/* Get the tracepoint ring with mem I/O access. */
-	memio_ring = &(fwtp_cpm_dev->memio_ring_list[dev_num]);
-	ret = fwtp_dev_get_memio_ring(fwtp_dev,
-				      fwtp_dev->fwtp_ipc_client.ring_num,
-				      memio_ring);
+	fwtp_dev->memio_ring = devm_kzalloc(
+		fwtp_cpm_dev->dev, sizeof(struct tracepoint_ring), GFP_KERNEL);
+	if (!fwtp_dev->memio_ring)
+		return -ENOMEM;
+
+	ret = fwtp_dev_get_memio_ring(
+		fwtp_dev,
+		fwtp_dev->fwtp_ipc_client.client_ring_list[0].ring_num,
+		fwtp_dev->memio_ring);
 	if (ret) {
 		dev_err(fwtp_dev->dev,
 			"Failed to get tracepoint ring with error %d.\n", ret);
@@ -590,25 +603,52 @@ static int fwtp_cpm_init_dev(struct fwtp_cpm_dev *fwtp_cpm_dev,
 	}
 
 	/* Create the various device debugfs files. */
-	if (!debugfs_create_file("request_subscribe", 0220, root_subdev_debugfs,
-				 fwtp_dev, &fwtp_cpm_debugfs_fops_subscribe)) {
+	dentry = debugfs_create_file("request_subscribe", 0220,
+				     root_subdev_debugfs, fwtp_dev,
+				     &fwtp_cpm_debugfs_fops_subscribe);
+	if (IS_ERR(dentry)) {
 		dev_err(fwtp_dev->dev,
 			"Failed to create a subscription debugfs file.\n");
-		return -ENOENT;
+		return PTR_ERR(dentry);
 	}
-	if (!debugfs_create_file("enable_log", 0220, root_subdev_debugfs,
-				 fwtp_dev, &fwtp_cpm_debugfs_fops_enable_log)) {
+	dentry = debugfs_create_file("enable_log", 0220, root_subdev_debugfs,
+				     fwtp_dev,
+				     &fwtp_cpm_debugfs_fops_enable_log);
+	if (IS_ERR(dentry)) {
 		dev_err(fwtp_dev->dev,
 			"Failed to create an enable kernel log debugfs file.\n");
-		return -ENOENT;
+		return PTR_ERR(dentry);
 	}
 
-	if (!debugfs_create_file("enable_ftrace", 0220, root_subdev_debugfs,
-				 fwtp_dev,
-				 &fwtp_cpm_debugfs_fops_enable_ftrace)) {
+	dentry = debugfs_create_file("enable_ftrace", 0220, root_subdev_debugfs,
+				     fwtp_dev,
+				     &fwtp_cpm_debugfs_fops_enable_ftrace);
+	if (IS_ERR(dentry)) {
 		dev_err(fwtp_dev->dev,
 			"Failed to create an enable ftrace debugfs file.\n");
-		return -ENOENT;
+		return PTR_ERR(dentry);
+	}
+
+	/* Set up tracepoint decoder. */
+	if (fwtp_cpm_decoders[dev_num].clients) {
+		struct fwtp_decoder *decoder;
+
+		decoder = devm_kzalloc(fwtp_cpm_dev->dev, sizeof(*decoder),
+				       GFP_KERNEL);
+		if (!decoder)
+			return -ENOMEM;
+
+		ret = fwtp_decoder_init(decoder,
+					fwtp_cpm_decoders[dev_num].clients,
+					*fwtp_cpm_decoders[dev_num].size);
+		if (ret) {
+			dev_err(fwtp_cpm_dev->dev,
+				"Failed to init decoder for %s with error %d.\n",
+				tracepoint_name, ret);
+			return ret;
+		}
+
+		fwtp_dev->decoder = decoder;
 	}
 
 	return 0;
@@ -641,9 +681,8 @@ static int fwtp_cpm_init_dev_list(struct fwtp_cpm_dev *fwtp_cpm_dev)
 		const char *sub_dev_name;
 
 		/* Get the sub-device name. */
-		ret = of_property_read_string_index(dev->of_node,
-						    "tracepoint-list", i,
-						    &sub_dev_name);
+		ret = of_property_read_string_index(
+			dev->of_node, "tracepoint-list", i, &sub_dev_name);
 		if (ret) {
 			dev_err(dev,
 				"Failed to get sub-device index %d name with error %d.\n",
@@ -662,8 +701,13 @@ static int fwtp_cpm_init_dev_list(struct fwtp_cpm_dev *fwtp_cpm_dev)
 						FWTP_CPM_DEV_ID_CAP,
 						TRACEPOINT_REQUEST_CAP_DRAM,
 						CPM_STRING_TABLE_CAP);
+		} else if (strcmp(sub_dev_name, "vfa") == 0) {
+			ret = fwtp_cpm_init_dev(fwtp_cpm_dev, "vfa",
+						FWTP_CPM_DEV_ID_VFA,
+						TRACEPOINT_REQUEST_VFA_DRAM,
+						CPM_STRING_TABLE_VFA);
 		} else {
-			dev_warn(dev, "Sub-device name %s unregognized.\n",
+			dev_warn(dev, "Sub-device name %s unrecognized.\n",
 				 sub_dev_name);
 			ret = 0;
 		}
@@ -700,7 +744,6 @@ static int fwtp_cpm_probe(struct platform_device *pdev)
 		goto out;
 	}
 	platform_set_drvdata(pdev, fwtp_cpm_dev);
-	ftrace_fwtp_cpm_dev = fwtp_cpm_dev;
 	fwtp_cpm_dev->dev = dev;
 
 	/* Create a work item to handle tracepoint ring notifications. */
@@ -733,10 +776,10 @@ static int fwtp_cpm_probe(struct platform_device *pdev)
 	}
 
 	/* Get DMA memory. */
-	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(36));
 	if (ret) {
 		dev_err(dev,
-			"Failed to set DMA mask to 32 bits with error %d.\n",
+			"Failed to set DMA mask to 36 bits with error %d.\n",
 			ret);
 		goto out;
 	}
@@ -776,9 +819,9 @@ static int fwtp_cpm_probe(struct platform_device *pdev)
 	 * tracepoints.
 	 */
 	fwtp_cpm_dev->debugfs_root = debugfs_create_dir(dev_name(dev), NULL);
-	if (!fwtp_cpm_dev->debugfs_root) {
+	if (IS_ERR(fwtp_cpm_dev->debugfs_root)) {
 		dev_err(dev, "Failed to create a debugfs directory.\n");
-		ret = -ENOENT;
+		ret = PTR_ERR(fwtp_cpm_dev->debugfs_root);
 		goto out;
 	}
 
@@ -794,13 +837,12 @@ static int fwtp_cpm_probe(struct platform_device *pdev)
 	/* Initialize the CPM tracepoint decoder. */
 	initialize_cpm_tracepoint_decoder();
 	fwtp_ipc_client = &(fwtp_dev->fwtp_ipc_client);
-	cpm_tracepoint_decoder_set_string_table(fwtp_ipc_client->string_table,
-						fwtp_ipc_client
-							->string_table_size,
-						fwtp_ipc_client
-							->string_table_offset);
-	cpm_tracepoint_decoder_set_enable_cb(fwtp_cpm_tracepoint_decoder_enable_cb,
-					     fwtp_dev);
+	cpm_tracepoint_decoder_set_string_table(
+		fwtp_ipc_client->string_table,
+		fwtp_ipc_client->string_table_size,
+		fwtp_ipc_client->string_table_offset);
+	cpm_tracepoint_decoder_set_enable_cb(
+		fwtp_cpm_tracepoint_decoder_enable_cb, fwtp_dev);
 
 out:
 	/* Clean up. */
@@ -819,7 +861,7 @@ out:
  *
  * @pdev: The platform device to remove.
  */
-static int fwtp_cpm_remove(struct platform_device *pdev)
+static void fwtp_cpm_remove(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct fwtp_cpm_dev *fwtp_cpm_dev;
@@ -831,19 +873,12 @@ static int fwtp_cpm_remove(struct platform_device *pdev)
 	 */
 	fwtp_cpm_dev = platform_get_drvdata(pdev);
 	if (!fwtp_cpm_dev)
-		return 0;
+		return;
 	platform_set_drvdata(pdev, NULL);
-	ftrace_fwtp_cpm_dev = NULL;
 
 	/* Deinitialize the CPM tracepoint decoder. */
 	cpm_tracepoint_decoder_set_enable_cb(NULL, NULL);
 	cpm_tracepoint_decoder_set_string_table(NULL, 0, 0);
-
-	/* Free the mem I/O tracepoint rings. */
-	for (i = 0; i < FWTP_CPM_DEV_NUM; i++) {
-		fwtp_dev_free_memio_ring(&(fwtp_cpm_dev->fwtp_dev_list[i]),
-					 &(fwtp_cpm_dev->memio_ring_list[i]));
-	}
 
 	/*
 	 * Remove the debugfs directory used to configure publishing of CPM
@@ -871,8 +906,6 @@ static int fwtp_cpm_remove(struct platform_device *pdev)
 
 	/* Log removal. */
 	dev_dbg(dev, "Removed CPM FWTP device.\n");
-
-	return 0;
 }
 
 /*******************************************************************************

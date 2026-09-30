@@ -1,7 +1,7 @@
 /*
  * Linux cfg80211 driver
  *
- * Copyright (C) 2025, Broadcom.
+ * Copyright (C) 2026, Broadcom.
  *
  *      Unless you and Broadcom execute a separate written software license
  * agreement governing use of this software, this software is licensed to you
@@ -28,15 +28,13 @@
 #ifndef _wl_cfg80211_h_
 #define _wl_cfg80211_h_
 
-#if defined(__linux__) && !defined(DHD_EFI)
-#include <linux/sched/clock.h>
-#endif
-#include <linux/rfkill.h>
 #include <linux/wireless.h>
 #include <typedefs.h>
 #include <ethernet.h>
 #include <wlioctl.h>
+#include <linux/wireless.h>
 #include <net/cfg80211.h>
+#include <linux/rfkill.h>
 #include <osl.h>
 #if defined(BCMDONGLEHOST)
 #include <dngl_stats.h>
@@ -1143,7 +1141,7 @@ struct beacon_proberesp {
 	__le64 timestamp;
 	__le16 beacon_int;
 	__le16 capab_info;
-	u8 variable[];
+	u8 variable[0];
 } __attribute__ ((packed));
 
 /* driver configuration */
@@ -3134,6 +3132,8 @@ wl_iftype_to_str(int wl_iftype)
 
 #define IS_AKM_SUITE_SAE_FT(sec) (sec->wpa_auth == WLAN_AKM_SUITE_FT_OVER_SAE)
 #define IS_AKM_SUITE_CCKM(sec) ({BCM_REFERENCE(sec); FALSE;})
+#define IS_CIPHER_WEP(cipher) (cipher == WLAN_CIPHER_SUITE_WEP40) || \
+				(cipher == WLAN_CIPHER_SUITE_WEP104)
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 0, 0))
 #define STA_INFO_BIT(info) (1ul << NL80211_STA_ ## info)

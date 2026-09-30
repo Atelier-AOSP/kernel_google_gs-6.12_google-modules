@@ -9,6 +9,7 @@
  * published by the Free Software Foundation.
  */
 
+#include <linux/debugfs.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -27,8 +28,8 @@
 #include <drm/drm_vblank.h>
 #include <video/mipi_display.h>
 
-#define CREATE_TRACE_POINTS
 #include <trace/dpu_trace.h>
+#include <trace/panel_trace.h>
 #include "../exynos_drm_connector.h"
 #include "../exynos_drm_decon.h"
 #include "../exynos_drm_dsim.h"
@@ -813,6 +814,9 @@ static void exynos_panel_handoff(struct exynos_panel *ctx)
 		exynos_panel_set_power(ctx, true);
 		/* We don't do panel reset while booting, so call post power here */
 		exynos_panel_post_power_on(ctx);
+		/* Manually update the DRM panel state to fix mismatch during handoff */
+		ctx->panel.enabled = true;
+		ctx->panel.prepared = true;
 	} else {
 		ctx->panel_state = PANEL_STATE_UNINITIALIZED;
 		gpiod_direction_output(ctx->reset_gpio, 0);
@@ -1040,6 +1044,7 @@ int exynos_panel_disable(struct drm_panel *panel)
 	ctx->current_binned_lp = NULL;
 	ctx->cabc_mode = CABC_OFF;
 	ctx->ssc_en = false;
+	ctx->current_cabc_mode = CABC_OFF;
 
 	mutex_lock(&ctx->mode_lock);
 	_exynos_panel_disable_normal_feat_locked(ctx);
@@ -1294,6 +1299,26 @@ static const char *exynos_panel_get_state_str(enum exynos_panel_state state)
 	return state_str[state];
 }
 
+static void exynos_panel_set_cabc(struct exynos_panel *ctx, enum exynos_cabc_mode cabc_mode)
+{
+	const struct exynos_panel_funcs *funcs = ctx->desc->exynos_panel_func;
+	struct backlight_device *bl = ctx->bl;
+	u8 mode;
+	bool force_off = (bl->props.brightness <= ctx->desc->min_brightness);
+
+	if (!funcs || !funcs->set_cabc_mode)
+		return;
+
+	/* force off will not change the cabc_mode node */
+	mode = !force_off ? cabc_mode : CABC_OFF;
+	if (ctx->current_cabc_mode != mode) {
+		funcs->set_cabc_mode(ctx, mode);
+		ctx->current_cabc_mode = mode;
+	}
+	ctx->cabc_mode = cabc_mode;
+	dev_dbg(ctx->dev, "set cabc mode: %d, force_off: %d\n", cabc_mode, force_off);
+}
+
 static int exynos_update_status(struct backlight_device *bl)
 {
 	struct exynos_panel *ctx = bl_get_data(bl);
@@ -1344,6 +1369,10 @@ static int exynos_update_status(struct backlight_device *bl)
 		schedule_work(&ctx->notify_brightness_changed_work);
 		dev_dbg(ctx->dev, "bl range is changed to %d\n", bl_range);
 	}
+
+	if (ctx->cabc_mode && brightness)
+		exynos_panel_set_cabc(ctx, ctx->cabc_mode);
+
 	mutex_unlock(&ctx->mode_lock);
 	return 0;
 }
@@ -2556,20 +2585,6 @@ static void exynos_panel_set_dimming(struct exynos_panel *ctx, bool dimming_on)
 	mutex_unlock(&ctx->mode_lock);
 }
 
-static void exynos_panel_set_cabc(struct exynos_panel *ctx, enum exynos_cabc_mode cabc_mode)
-{
-	const struct exynos_panel_funcs *funcs = ctx->desc->exynos_panel_func;
-
-	if (!funcs || !funcs->set_cabc_mode)
-		return;
-
-	mutex_lock(&ctx->mode_lock);
-	if (cabc_mode != ctx->cabc_mode)
-		funcs->set_cabc_mode(ctx, cabc_mode);
-
-	mutex_unlock(&ctx->mode_lock);
-}
-
 static void exynos_panel_lhbm_on_delay_frames(struct drm_crtc *crtc,
 						struct exynos_panel *ctx)
 {
@@ -3068,6 +3083,7 @@ static ssize_t exynos_dsi_dcs_transfer(struct mipi_dsi_device *dsi, u8 type,
 				     const void *data, size_t len, u16 flags)
 {
 	const struct mipi_dsi_host_ops *ops = dsi->host->ops;
+	struct exynos_panel *ctx = mipi_dsi_get_drvdata(dsi);
 	bool is_last;
 	struct mipi_dsi_msg msg = {
 		.channel = dsi->channel,
@@ -3082,7 +3098,7 @@ static ssize_t exynos_dsi_dcs_transfer(struct mipi_dsi_device *dsi, u8 type,
 	msg.flags = flags;
 
 	is_last = ((flags & EXYNOS_DSI_MSG_QUEUE) == 0) || (flags & EXYNOS_DSI_MSG_FORCE_FLUSH);
-	trace_dsi_tx(msg.type, msg.tx_buf, msg.tx_len, is_last, 0);
+	trace_dsi_tx(ctx->panel_index, msg.type, msg.tx_buf, msg.tx_len, is_last, 0);
 	if (dsi->mode_flags & MIPI_DSI_MODE_LPM)
 		msg.flags |= MIPI_DSI_MSG_USE_LPM;
 

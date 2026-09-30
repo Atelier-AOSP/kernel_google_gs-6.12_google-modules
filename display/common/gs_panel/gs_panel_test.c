@@ -66,6 +66,7 @@ int gs_panel_read_register_value(struct gs_panel_test *test, const struct gs_pan
 		return -E2BIG;
 	}
 
+	mutex_lock(&ctx->mode_lock);
 	/* TODO: Optional for common registers */
 	send_cmdset_to_panel(ctx, gs_panel_test_get_global_pre_read_cmds(test));
 	send_cmdset_to_panel(ctx, reg->pre_read_cmdset);
@@ -92,6 +93,7 @@ int gs_panel_read_register_value(struct gs_panel_test *test, const struct gs_pan
 
 	send_cmdset_to_panel(ctx, reg->post_read_cmdset);
 	send_cmdset_to_panel(ctx, gs_panel_test_get_global_post_read_cmds(test));
+	mutex_unlock(&ctx->mode_lock);
 
 	return ret;
 }

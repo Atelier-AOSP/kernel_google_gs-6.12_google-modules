@@ -12,8 +12,8 @@
 #include <pvrsrvkm/services/system/include/syscommon.h>
 #include <pvrsrvkm/services/system/include/sysconfig_cmn.h>
 #include <pvrsrvkm/services/server/devices/volcanic/rgxdevice.h>
-#include <pvrsrvkm/services/server/devices/rgxstartstop.h>
-#include <pvrsrvkm/services/server/devices/rgxfwimageutils.h>
+#include <pvrsrvkm/services/server/devices/hal/rgx/rgxstartstop.h>
+#include <pvrsrvkm/services/server/devices/hal/rgx/rgxfwimageutils.h>
 #include <pvrsrvkm/services/include/rgx_memallocflags.h>
 
 #include <pvr_drv.h>
@@ -31,6 +31,8 @@
 #include "sscd.h"
 #include "uid_time_in_state.h"
 #include "gpu_uevent.h"
+#include "scheduling.h"
+#include <trace/hooks/systrace.h>
 
 #if defined(SUPPORT_TRUSTED_DEVICE)
 #include "gpu_secure.h"
@@ -106,11 +108,11 @@ enum GPU_HEAPS {
 };
 
 #define PHYS_HEAP_IPA_CONFIG(PBHA_POLICY)                                                          \
-	((IPA_CONFIG){                                                                             \
-		.ui8IPAPolicyDefault = (PBHA_POLICY),                                              \
-		.ui8IPAPolicyMask = PBHA_MASK,                                                     \
-		.ui8IPAPolicyShift = PBHA_BIT_POS,                                                 \
-	})
+       ((IPA_CONFIG){                                                                             \
+               .ui8IPAPolicyDefault = (PBHA_POLICY),                                              \
+               .ui8IPAPolicyMask = PBHA_MASK,                                                     \
+               .ui8IPAPolicyShift = PBHA_BIT_POS,                                                 \
+       })
 
 /* This can't be const, as the physical address range of the trusted firmware
  * carveout will be populated from device-tree.
@@ -236,9 +238,21 @@ static void rgx_heaps_configure(phys_addr_t carveout_base)
 	 * -------------------------------------------------------------------------------------
 	 * |<---- 2 MB ------->|<----------30MB-------><---------32MB-------->|<-----1 MB----->|
 	 * -------------------------------------------------------------------------------------
+	 *
+	 * Note: Each sub-section within FW_PRIVATE_HEAP (FW_CODE, FW_PRIV_DATA, FW_PRIV_RODATA)
+	 * must be 16KB-aligned and their sum must equal exactly 2MB (SECURE_FW_MEM_SIZE).
+	 * This ensures correct MMU page table mapping without address shifts on 16KB/64KB systems.
 	 */
 
-	static_assert((RGX_FW_CODE_SECTION_SIZE + RGX_FW_DATA_SECTION_SIZE + RGX_FW_RODATA_SECTION_SIZE) == SECURE_FW_MEM_SIZE, "FW PRIVATE HEAPs must be exactly 2MB");
+	static_assert((RGX_FW_CODE_SECTION_SIZE + RGX_FW_DATA_SECTION_SIZE +
+		       RGX_FW_RODATA_SECTION_SIZE) == SECURE_FW_MEM_SIZE,
+		      "FW PRIVATE HEAPs must be exactly 2MB");
+	static_assert((RGX_FW_CODE_SECTION_SIZE % 0x4000) == 0,
+		      "RGX_FW_CODE_SECTION_SIZE must be 16KB aligned");
+	static_assert((RGX_FW_DATA_SECTION_SIZE % 0x4000) == 0,
+		      "RGX_FW_DATA_SECTION_SIZE must be 16KB aligned");
+	static_assert((RGX_FW_RODATA_SECTION_SIZE % 0x4000) == 0,
+		      "RGX_FW_RODATA_SECTION_SIZE must be 16KB aligned");
 
 	size_t offset = 0;
 
@@ -327,10 +341,10 @@ static void gpu_error_notify(IMG_HANDLE sysdata, PVRSRV_ROBUSTNESS_NOTIFY_DATA *
 {
 	struct pixel_gpu_device * const pixel_dev = (struct pixel_gpu_device *)sysdata;
 	struct device * const dev = pixel_dev->dev;
+	char buf[128] = { 0 };
+	int pid = error->pid ? error->pid : current->tgid;
 
 	switch (error->eResetReason) {
-	case RGX_CONTEXT_RESET_REASON_GUILTY_OVERRUNING:
-	case RGX_CONTEXT_RESET_REASON_INNOCENT_OVERRUNING:
 	case RGX_CONTEXT_RESET_REASON_HARD_CONTEXT_SWITCH:
 	case RGX_CONTEXT_RESET_REASON_WGP_CHECKSUM:
 	case RGX_CONTEXT_RESET_REASON_TRP_CHECKSUM:
@@ -355,6 +369,8 @@ static void gpu_error_notify(IMG_HANDLE sysdata, PVRSRV_ROBUSTNESS_NOTIFY_DATA *
 	case RGX_CONTEXT_RESET_REASON_NONE:
 	case RGX_CONTEXT_RESET_REASON_GUILTY_LOCKUP:
 	case RGX_CONTEXT_RESET_REASON_INNOCENT_LOCKUP:
+	case RGX_CONTEXT_RESET_REASON_GUILTY_OVERRUNING:
+	case RGX_CONTEXT_RESET_REASON_INNOCENT_OVERRUNING:
 	default:
 		break;
 	}
@@ -369,12 +385,18 @@ static void gpu_error_notify(IMG_HANDLE sysdata, PVRSRV_ROBUSTNESS_NOTIFY_DATA *
 		dev_warn(dev, "  ext_job_ref=%u dm=%s",
 			 error->uErrData.sChecksumErrData.ui32ExtJobRef,
 			 rgxfwif_dm_str(error->uErrData.sChecksumErrData.eDM));
+		scnprintf(buf, sizeof(buf), "GPU Reset: %s (%s)",
+			rgx_context_reset_reason_str(error->eResetReason),
+			rgxfwif_dm_str(error->uErrData.sChecksumErrData.eDM));
 		break;
 
 	case RGX_CONTEXT_RESET_REASON_FW_PAGEFAULT:
 		dev_warn(dev, "  fw_fault_addr=" IMG_DEV_VIRTADDR_FMTSPEC,
 			 error->uErrData.sFwPFErrData.sFWFaultAddr.uiAddr);
 		gpu_uevent_kmd_error_send(pixel_dev, GPU_UEVENT_INFO_FW_PAGEFAULT);
+		scnprintf(buf, sizeof(buf), "GPU Reset: %s Addr 0x%llx",
+			rgx_context_reset_reason_str(error->eResetReason),
+			(unsigned long long)error->uErrData.sFwPFErrData.sFWFaultAddr.uiAddr);
 		break;
 
 	case RGX_CONTEXT_RESET_REASON_HOST_WDG_FW_ERR:
@@ -382,6 +404,10 @@ static void gpu_error_notify(IMG_HANDLE sysdata, PVRSRV_ROBUSTNESS_NOTIFY_DATA *
 			 error->uErrData.sHostWdgData.ui32Status,
 			 error->uErrData.sHostWdgData.ui32Reason);
 		gpu_uevent_kmd_error_send(pixel_dev, GPU_UEVENT_INFO_HOST_WDG_FW_ERROR);
+		scnprintf(buf, sizeof(buf), "GPU Reset: %s Status %u, Reason %u",
+			rgx_context_reset_reason_str(error->eResetReason),
+			error->uErrData.sHostWdgData.ui32Status,
+			error->uErrData.sHostWdgData.ui32Reason);
 		break;
 
 	case RGX_CONTEXT_RESET_REASON_GUILTY_LOCKUP:
@@ -409,16 +435,29 @@ static void gpu_error_notify(IMG_HANDLE sysdata, PVRSRV_ROBUSTNESS_NOTIFY_DATA *
 				 rgxfwif_dm_str(lockup_data->eDM));
 
 		gpu_uevent_send(pixel_dev, &evt);
+	}
+	__fallthrough;
+	case RGX_CONTEXT_RESET_REASON_GUILTY_OVERRUNING:
+	case RGX_CONTEXT_RESET_REASON_INNOCENT_OVERRUNING:
+	{
+		scnprintf(buf, sizeof(buf), "GPU Reset: %s (%s)",
+			rgx_context_reset_reason_str(error->eResetReason),
+			rgxfwif_dm_str(error->uErrData.sGuiltyLockupData.eDM));
 		break;
 	}
 
 	default:
 		// no extra error info
+		scnprintf(buf, sizeof(buf), "GPU Reset: %s",
+			rgx_context_reset_reason_str(error->eResetReason));
 		break;
 	}
 
+	__ATRACE_BEGIN_PID(pid, buf);
+	__ATRACE_END_PID(pid, "");
 }
 
+#if defined(SUPPORT_FOREIGN_FENCE_TOKEN)
 static void release_fence_data(IMG_HANDLE sys_data, IMG_UINT16 fence_data)
 {
 	struct pixel_gpu_device *pixel_dev = (struct pixel_gpu_device *)sys_data;
@@ -426,19 +465,22 @@ static void release_fence_data(IMG_HANDLE sys_data, IMG_UINT16 fence_data)
 
 	fence_manager_iif_retire(pixel_dev, &handle);
 }
+#endif
 
+#if defined(SUPPORT_FOREIGN_FENCE_TOKEN) || defined(SUPPORT_FASTPATH_FENCE)
 static IMG_BOOL extract_fence_data(IMG_HANDLE sys_data, IMG_HANDLE hEnvFenceObjPtr,
-		IMG_UINT16 *pui16FFToken)
+		SYNC_CHECKPOINT_FF_TOKEN *puiFFToken)
 {
 	struct pixel_gpu_device *pixel_dev = (struct pixel_gpu_device *)sys_data;
 	struct dma_fence *fence = hEnvFenceObjPtr;
 
 	union pixel_rgxfwif_iif_handle handle = fence_manager_extract_iif(pixel_dev, fence);
 
-	*pui16FFToken = handle.data;
+	*puiFFToken = handle.data;
 
 	return handle.valid;
 }
+#endif
 
 #if !defined(SUPPORT_TRUSTED_DEVICE)
 static int map_physmem_fw(struct pixel_gpu_device *pixel_dev)
@@ -480,8 +522,8 @@ static int map_physmem_fw(struct pixel_gpu_device *pixel_dev)
 	/* Provide the FW with the base address */
 	info->psRGXFWIfSysInit->sCustomerRegBase =
 		pixel_dev->gpu_phys_mem_import->sDeviceImport.sDevVAddr;
-	dev_dbg(pixel_dev->dev, "FW reg block va: %llx",
-		pixel_dev->gpu_phys_mem_import->sDeviceImport.sDevVAddr.uiAddr);
+	PVR_DPF((PVR_DBG_CUSTOMER, "FW reg block va: %llx",
+		pixel_dev->gpu_phys_mem_import->sDeviceImport.sDevVAddr.uiAddr));
 exit:
 	return ret;
 }
@@ -554,6 +596,7 @@ static const struct subsystem_init_table_entry subsys_init[] = {
 	{gpu_sscd_init, gpu_sscd_deinit, "Failed to initialize SSCD"},
 	{init_pixel_uid_tis, deinit_pixel_uid_tis, "Failed to initialize per-UID time-in-state"},
 	{gpu_uevent_init, gpu_uevent_term, "Failed to initialize GPU uevent"},
+	{init_scheduling, deinit_scheduling, "Failed to initialize GPU scheduling adjustments"},
 };
 
 static void subsystem_deinit(struct pixel_gpu_device *pixel_dev, int i)
@@ -710,7 +753,7 @@ PVRSRV_ERROR SysDevInit(void *osdev, PVRSRV_DEVICE_CONFIG **devcfg)
 	int ret;
 	u32 init_frequency;
 
-	dev_dbg(dev, "> %s", __func__);
+	PVR_DPF((PVR_DBG_CUSTOMER, "> %s", __func__));
 
 	// Inform the kernel that the GPU can access the full 40-bit IPA space, so it doesn't need
 	// to allocate "bounce buffers" for reading/writing data outside the GPU's accessible
@@ -722,7 +765,7 @@ PVRSRV_ERROR SysDevInit(void *osdev, PVRSRV_DEVICE_CONFIG **devcfg)
 		ret = PVRSRV_ERROR_INIT_FAILURE;
 		goto init_fail;
 	}
-	dev_dbg(dev, "regs: %pa .. %pa", &reg_res->start, &reg_res->end);
+	PVR_DPF((PVR_DBG_CUSTOMER, "regs: %pa .. %pa", &reg_res->start, &reg_res->end));
 
 	irq = platform_get_irq(to_platform_device(dev), 0);
 	if (irq < 0) {
@@ -730,7 +773,7 @@ PVRSRV_ERROR SysDevInit(void *osdev, PVRSRV_DEVICE_CONFIG **devcfg)
 		ret = PVRSRV_ERROR_INIT_FAILURE;
 		goto init_fail;
 	}
-	dev_dbg(dev, "irq: %d", irq);
+	PVR_DPF((PVR_DBG_CUSTOMER, "irq: %d", irq));
 
 	pixel_dev = kzalloc(sizeof(struct pixel_gpu_device), GFP_KERNEL);
 	if (!pixel_dev) {
@@ -756,7 +799,7 @@ PVRSRV_ERROR SysDevInit(void *osdev, PVRSRV_DEVICE_CONFIG **devcfg)
 	cfg->sRegsCpuPBase.uiAddr	= reg_res->start;
 	cfg->ui32RegsSize		= resource_size(reg_res);
 	cfg->ui32IRQ			= irq;
-	cfg->eCacheSnoopingMode		= PVRSRV_DEVICE_SNOOP_CPU_ONLY;
+	cfg->eSystemCoherencyMode       = PVRSRV_DEVICE_SNOOP_CPU_ONLY;
 	cfg->hSysData			= pixel_dev;
 	cfg->bHasNonMappableLocalMemory = false;
 	cfg->bHasFBCDCVersion31		= true;
@@ -782,8 +825,12 @@ PVRSRV_ERROR SysDevInit(void *osdev, PVRSRV_DEVICE_CONFIG **devcfg)
 	cfg->pszSecureDMAHeapName = PVR_SECURE_DMA_HEAP_NAME;
 #endif
 
+#if defined(SUPPORT_FOREIGN_FENCE_TOKEN) || defined(SUPPORT_FASTPATH_FENCE)
 	cfg->pfnSysDevExtractFFToken = extract_fence_data;
+#endif
+#if defined(SUPPORT_FOREIGN_FENCE_TOKEN)
 	cfg->pfnSysDevReleaseFF = release_fence_data;
+#endif
 	cfg->pfnRecordWorkPeriod = work_period_callback;
 
 	if (of_property_read_u32_index(dev->of_node, "init-frequency-hz", 0, &init_frequency)) {
@@ -804,7 +851,7 @@ PVRSRV_ERROR SysDevInit(void *osdev, PVRSRV_DEVICE_CONFIG **devcfg)
 		goto init_fail;
 
 	*devcfg = cfg;
-	dev_dbg(dev, "< %s", __func__);
+	PVR_DPF((PVR_DBG_CUSTOMER, "< %s", __func__));
 	return PVRSRV_OK;
 
 init_fail:
@@ -838,9 +885,7 @@ void SysDevDeInit(PVRSRV_DEVICE_CONFIG *devcfg)
 PVRSRV_ERROR SysDebugInfo(PVRSRV_DEVICE_CONFIG *devcfg, DUMPDEBUG_PRINTF_FUNC *dbg_printf,
 			  void *dbg_file)
 {
-	struct device * const dev = (struct device *)devcfg->pvOSDevice;
-
-	dev_dbg(dev, "%s", __func__);
+	PVR_DPF((PVR_DBG_CUSTOMER, "%s", __func__));
 	return PVRSRV_OK;
 }
 

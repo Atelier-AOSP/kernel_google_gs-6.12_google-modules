@@ -404,33 +404,54 @@ _ErrorUnlock:
 	return eError;
 }
 
-/*************************************************************************/ /*!
-@Function       RGXPDVFSCheckCoreClkRateChange
-@Description    Checks if core clock rate has changed since the last snap-shot.
-@Input          psDevInfo    A pointer to PVRSRV_RGXDEV_INFO.
-@Return         None.
-*/ /**************************************************************************/
-void RGXPDVFSCheckCoreClkRateChange(PVRSRV_RGXDEV_INFO *psDevInfo)
+#if defined(SUPPORT_PDVFS_OPS)
+PVRSRV_ERROR PDVFSSetGovernor(PVRSRV_RGXDEV_INFO *psDevInfo, IMG_UINT32 ui32Governor)
 {
-	if (!psDevInfo->pui32RGXFWIFCoreClkRate)
-	{
-		return;
-	}
+	PVRSRV_ERROR			eError = PVRSRV_OK;
+	RGXFWIF_RUNTIME_CFG		*psRuntimeCfg = psDevInfo->psRGXFWIfRuntimeCfg;
 
-	IMG_UINT32 ui32CoreClkRate = *psDevInfo->pui32RGXFWIFCoreClkRate;
+	PVRSRV_VZ_RET_IF_MODE(GUEST, DEVINFO, psDevInfo, PVRSRV_ERROR_NOT_SUPPORTED);
 
 	if (!_PDVFSEnabled())
 	{
 		/* No log message to avoid excessive messages */
-		return;
+		return PVRSRV_OK;
 	}
 
-	if (ui32CoreClkRate != 0 && psDevInfo->ui32CoreClkRateSnapshot != ui32CoreClkRate)
+	/* Update the firmware config */
+	psRuntimeCfg->ui32Governor = ui32Governor;
+	OSWriteMemoryBarrier(&psRuntimeCfg->ui32Governor);
+	RGXFwSharedMemCacheOpValue(psRuntimeCfg->ui32Governor, FLUSH);
+
+	/* Take power lock */
+	PVRSRVPowerLockWrite(psDevInfo->psDeviceNode);
+
+	if (PVRSRVIsDevicePowered(psDevInfo->psDeviceNode))
 	{
-		psDevInfo->ui32CoreClkRateSnapshot = ui32CoreClkRate;
-		RGX_PROCESS_CORE_CLK_RATE_CHANGE(psDevInfo, ui32CoreClkRate);
+		RGXFWIF_KCCB_CMD		sGPCCBCmd;
+		IMG_UINT32				ui32CmdKCCBSlot;
+
+		sGPCCBCmd.eCmdType = RGXFWIF_KCCB_CMD_PDVFS_SET_CONFIG;
+		sGPCCBCmd.uCmdData.sDVFSData.eReqType = RGXFWIF_DVFS_GOVERNOR;
+
+		/* Submit command to the firmware. */
+		eError = RGXScheduleCommandAndGetKCCBSlot(psDevInfo,
+			RGXFWIF_DM_GP,
+			&sGPCCBCmd,
+			PDUMP_FLAGS_CONTINUOUS,
+			&ui32CmdKCCBSlot);
+
+		if (eError != PVRSRV_OK)
+		{
+			PVR_DPF((PVR_DBG_WARNING, "%s: Unable to send command (%u).", __func__, eError));
+		}
+
 	}
+
+	PVRSRVPowerUnlockWrite(psDevInfo->psDeviceNode);
+	return eError;
 }
+#endif
 
 /*************************************************************************/ /*!
 @Function       RGXPDVFSCheckUtilisationChange

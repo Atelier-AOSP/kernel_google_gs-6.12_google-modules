@@ -339,6 +339,11 @@ properties:
     description: cycle count grace for bhi algo with boundary
     $ref: /schemas/types.yaml#/definitions/uint32
 
+  google,bhi-grace-index-threshold:
+    description: health index threshold under grace cycle count to not report BH_NOT_AVAILABLE,
+      in hundredths of a percent (e.g., 9250 = 92.5%)
+    $ref: /schemas/types.yaml#/definitions/uint32
+
   google,bhi-l-bound:
     description: capacity lower bound for bhi algo with boundary
     $ref: /schemas/types.yaml#/definitions/uint16-array
@@ -367,3 +372,7 @@ properties:
       immediately to the next charge tier. Decreases the charge loop rerun time from the default to
       5 seconds.
     type: boolean
+
+  google,chg-transition-debounce-sec:
+    description: Hysteresis debounce in seconds to maintain charging status during transitions
+    $ref: /schemas/types.yaml#/definitions/uint32

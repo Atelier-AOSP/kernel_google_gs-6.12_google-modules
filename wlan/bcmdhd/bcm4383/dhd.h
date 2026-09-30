@@ -1338,11 +1338,23 @@ typedef struct dhd_db7_info {
 } dhd_db7_info_t;
 
 #ifdef DHD_ART
+#ifdef WONDERTAP
+#define IS_ART_IFACE(ifname) strstr(ifname, "wondertap0")
+#else
 #define IS_ART_IFACE(ifname) strstr(ifname, "radiotap0")
+#endif /* WONDERTAP */
 typedef struct dhd_art_counters {
     uint64 rx_packets;
     uint64 rx_dbg_monitor_packets;
     uint64 tx_packets;
+    uint64 tx_uc_data;
+    uint64 tx_mc_data;
+    uint64 tx_bcast_mgmt;
+    uint64 tx_uc_mgmt;
+    uint64 rx_uc_data;
+    uint64 rx_mc_data;
+    uint64 rx_bcast_mgmt;
+    uint64 rx_uc_mgmt;
     uint64 ctrl_packets;
     uint64 rx_no_monitor_dev_errors;
     uint64 rx_skb_realloc_headroom_errors;
@@ -2094,6 +2106,10 @@ typedef struct dhd_pub {
 	bool host_art_enabled;
 	bool dongle_art_enabled;
 	bool usr_art_enabled;
+#ifdef WONDERTAP
+	bool rate_adaptation_enable;
+	uint8 tx_rate_mask;
+#endif /* WONDERTAP */
 #endif /* DHD_ART */
 #ifdef DHD_LPCAP
 	bool lpcap_active;
@@ -2203,6 +2219,8 @@ typedef struct dhd_pub {
 	bool force_wl_reg_off;
 	bool reset_5g_rffe_vio;
 #ifdef DHD_ART
+	u8 art_bssid[ETHER_ADDR_LEN]; /* BSSID filter */
+	u8 art_mac_addr[ETHER_ADDR_LEN];
 	dhd_art_counters_t art_counters;
 #endif /* DHD_ART */
 } dhd_pub_t;
@@ -3494,6 +3512,7 @@ extern int dhd_get_ap_isolate(dhd_pub_t *dhdp, uint32 idx);
 extern int dhd_set_ap_isolate(dhd_pub_t *dhdp, uint32 idx, int val);
 extern int dhd_bssidx2idx(dhd_pub_t *dhdp, uint32 bssidx);
 extern struct net_device *dhd_linux_get_primary_netdev(dhd_pub_t *dhdp);
+extern void dhd_force_close_primary_dev(dhd_pub_t *dhdp);
 #else /* __linux__ */
 static INLINE bool dhd_sta_associated(dhd_pub_t *dhdp, uint32 bssidx, uint8 *mac)
 {
@@ -5356,4 +5375,7 @@ chanspec_t dhd_get_monitor_chspec(dhd_pub_t *dhdp);
 extern void *dhd_validate_packet_address(dhd_pub_t *dhd, void *pkt);
 extern void dhd_enqueue_inv_address_queue(struct dhd_pub *dhdp, void *pkt);
 #endif /* DHD_VALIDATE_PKT_ADDRESS */
+#ifdef WONDERTAP
+int dhd_set_art_tx_rate_mask(dhd_pub_t *dhd, u8 ifidx, uint8 tx_rate_mask);
+#endif /* WONDERTAP */
 #endif /* _dhd_h_ */

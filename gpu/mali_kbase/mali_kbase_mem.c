@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note
 /*
  *
- * (C) COPYRIGHT 2010-2025 ARM Limited. All rights reserved.
+ * (C) COPYRIGHT 2010-2026 ARM Limited. All rights reserved.
  *
  * This program is free software and is provided to you under the terms of the
  * GNU General Public License version 2 as published by the Free Software
@@ -34,6 +34,7 @@
 
 #include <mali_kbase_config.h>
 #include <mali_kbase.h>
+#include <mali_kbase_defs.h>
 #include <mali_kbase_reg_track.h>
 #include <mali_kbase_caps.h>
 #include <hw_access/mali_kbase_hw_access_regmap.h>
@@ -477,8 +478,16 @@ int kbase_gpu_mmap(struct kbase_context *kctx, struct kbase_va_region *reg, u64 
 			(reg->flags | KBASE_REG_GPU_RD) & ~KBASE_REG_GPU_WR, KBASE_MEM_GROUP_SINK,
 			mmu_sync_info);
 		if (err)
-			goto bad_insert;
+			goto bad_padding;
 	}
+
+	dev_dbg(kctx->kbdev->dev,
+		"Mapped %zu pages to GPU at VA 0x%llx, flags 0x%lx for ctx %d_%d as_nr %d",
+		kbase_reg_current_backed_size(reg), reg->start_pfn << PAGE_SHIFT, reg->flags,
+		kctx->tgid, kctx->id, kctx->as_nr);
+
+	KBASE_KTRACE_ADD_MEM(kctx->kbdev, MEM_MAPPED, kctx, kbase_reg_current_backed_size(reg),
+			     reg->start_pfn << PAGE_SHIFT, reg->flags);
 
 	return err;
 
@@ -495,6 +504,11 @@ bad_aliased_insert:
 					 phys_alloc, alloc->imported.alias.aliased[i].length,
 					 alloc->imported.alias.aliased[i].length, kctx->as_nr);
 	}
+bad_padding:
+	if (reg->gpu_alloc->type == KBASE_MEM_TYPE_IMPORTED_UMM)
+		kbase_mmu_teardown_imported_pages(kctx->kbdev, &kctx->mmu, reg->start_pfn,
+						  alloc->pages, alloc->nents, alloc->nents,
+						  kctx->as_nr);
 bad_insert:
 	kbase_remove_va_region(kctx->kbdev, reg);
 
@@ -607,6 +621,14 @@ int kbase_gpu_munmap(struct kbase_context *kctx, struct kbase_va_region *reg)
 
 	if (alloc->type != KBASE_MEM_TYPE_ALIAS)
 		kbase_mem_phy_alloc_gpu_unmapped(reg->gpu_alloc);
+
+	dev_dbg(kctx->kbdev->dev,
+		"Unmapped %zu pages from GPU at VA 0x%llx, flags 0x%lx for ctx %d_%d as_nr %d",
+		kbase_reg_current_backed_size(reg), reg->start_pfn << PAGE_SHIFT, reg->flags,
+		kctx->tgid, kctx->id, kctx->as_nr);
+
+	KBASE_KTRACE_ADD_MEM(kctx->kbdev, MEM_UNMAPPED, kctx, kbase_reg_current_backed_size(reg),
+			     reg->start_pfn << PAGE_SHIFT, reg->flags);
 
 	return err;
 }
@@ -891,6 +913,9 @@ static int kbase_do_syncset(struct kbase_context *kctx, struct basep_syncset *ss
 	if (!(reg->flags & KBASE_REG_CPU_CACHED))
 		goto out_unlock;
 
+	if (reg->flags & KBASE_REG_DONT_NEED)
+		goto out_unlock;
+
 	start = (uintptr_t)sset->user_addr;
 	size = (size_t)sset->size;
 
@@ -1018,14 +1043,6 @@ int kbase_mem_free_region(struct kbase_context *kctx, struct kbase_va_region *re
 	if (err) {
 		dev_warn(kctx->kbdev->dev, "Could not unmap from the GPU...\n");
 		goto out;
-	}
-
-	if (((kbase_bits_to_zone(reg->flags)) == FIXED_VA_ZONE) ||
-	    ((kbase_bits_to_zone(reg->flags)) == EXEC_FIXED_VA_ZONE)) {
-		if (reg->flags & KBASE_REG_FIXED_ADDRESS)
-			atomic64_dec(&kctx->num_fixed_allocs);
-		else
-			atomic64_dec(&kctx->num_fixable_allocs);
 	}
 
 	KBASE_TLSTREAM_REGION_FREE(kctx->kbdev, kctx->id, reg->start_pfn << PAGE_SHIFT,
@@ -1707,9 +1724,7 @@ static size_t free_partial(struct kbase_context *kctx, struct tagged_addr tp, bo
 		struct kbase_mem_pool *pool = &kctx->mem_pools.large[sa->group_id];
 
 		list_del(&sa->link);
-		kbase_mem_pool_lock(pool);
-		kbase_mem_pool_free_locked(pool, head_page, false);
-		kbase_mem_pool_unlock(pool);
+		kbase_mem_pool_free_lite_defer(pool, head_page, false);
 		kfree(sa);
 		nr_pages_to_account = NUM_PAGES_IN_2MB_LARGE_PAGE;
 	} else if (bitmap_weight(sa->sub_pages, NUM_PAGES_IN_2MB_LARGE_PAGE) ==
@@ -1960,7 +1975,7 @@ void kbase_mem_kref_free(struct kref *kref)
 		/* raw pages, external cleanup */
 		break;
 	case KBASE_MEM_TYPE_IMPORTED_UMM:
-		if (!IS_ENABLED(CONFIG_MALI_DMA_BUF_MAP_ON_DEMAND)) {
+		if (!IS_ENABLED(CONFIG_MALI_DMA_BUF_MAP_ON_DEMAND) && alloc->imported.umm.sgt) {
 			WARN_ONCE(alloc->imported.umm.current_mapping_usage_count != 1,
 				  "WARNING: expected exactly 1 mapping, got %d",
 				  alloc->imported.umm.current_mapping_usage_count);
@@ -1980,8 +1995,11 @@ void kbase_mem_kref_free(struct kref *kref)
 		 */
 		if (kbase_csf_scheduler_delegate_imported_buf_alloc_free(alloc))
 			return;
-		dma_buf_detach(alloc->imported.umm.dma_buf, alloc->imported.umm.dma_attachment);
-		dma_buf_put(alloc->imported.umm.dma_buf);
+		if (alloc->imported.umm.dma_buf && alloc->imported.umm.dma_attachment) {
+			dma_buf_detach(alloc->imported.umm.dma_buf,
+				       alloc->imported.umm.dma_attachment);
+			dma_buf_put(alloc->imported.umm.dma_buf);
+		}
 		break;
 	case KBASE_MEM_TYPE_IMPORTED_USER_BUF:
 		switch (alloc->imported.user_buf.state) {
@@ -2097,6 +2115,12 @@ void kbase_set_phy_alloc_page_status(struct kbase_context *kctx, struct kbase_me
 
 		spin_lock(&page_md->migrate_lock);
 		page_md->status = PAGE_STATUS_SET(page_md->status, (u8)status);
+		if (status == ALLOCATED_MAPPED)
+			page_md->data.mapped.kctx_id = kctx->id;
+		else if (status == PT_MAPPED)
+			page_md->data.pt_mapped.kctx_id = kctx->id;
+		else
+			kbase_clear_page_metadata_kctx_id(page_md);
 		spin_unlock(&page_md->migrate_lock);
 	}
 }
@@ -2146,13 +2170,6 @@ bool kbase_check_alloc_flags(struct kbase_context *kctx, unsigned long flags)
 	/* BASE_MEM_IMPORT_SYNC_ON_MAP_UNMAP is only valid for imported memory
 	 */
 	if ((flags & BASE_MEM_IMPORT_SYNC_ON_MAP_UNMAP) == BASE_MEM_IMPORT_SYNC_ON_MAP_UNMAP)
-		return false;
-
-	/* Should not combine BASE_MEM_COHERENT_LOCAL with
-	 * BASE_MEM_COHERENT_SYSTEM
-	 */
-	if ((flags & (BASE_MEM_COHERENT_LOCAL | BASE_MEM_COHERENT_SYSTEM)) ==
-	    (BASE_MEM_COHERENT_LOCAL | BASE_MEM_COHERENT_SYSTEM))
 		return false;
 
 	if ((flags & BASE_MEM_SAME_VA) && (flags & (BASE_MEM_FIXABLE | BASE_MEM_FIXED)))
@@ -2812,6 +2829,12 @@ static int kbase_jit_grow(struct kbase_context *kctx, const struct base_jit_allo
 	if (!kbase_mem_evictable_unmake(reg->gpu_alloc))
 		goto update_failed;
 
+	/* The DONT_NEED flag is cleared once the region leaves the eviction
+	 * list. Mark it active before any path below can drop the region lock,
+	 * so external users continue to see the reused JIT as shrinkable.
+	 */
+	reg->flags |= KBASE_REG_ACTIVE_JIT_ALLOC;
+
 	if (reg->gpu_alloc->nents >= info->commit_pages)
 		goto done;
 
@@ -2892,12 +2915,15 @@ static int kbase_jit_grow(struct kbase_context *kctx, const struct base_jit_allo
 	spin_unlock(&kctx->mem_partials_lock);
 
 	ret = kbase_mem_grow_gpu_mapping(kctx, reg, info->commit_pages, old_size, mmu_sync_info);
-	/*
-	 * The grow failed so put the allocation back in the
-	 * pool and return failure.
+	/* Roll back the pages added above so the backed size still matches the
+	 * GPU mapping. The caller restores the region to the JIT pool.
 	 */
-	if (ret)
+	if (ret) {
+		if (reg->cpu_alloc != reg->gpu_alloc)
+			kbase_free_phy_pages_helper(reg->cpu_alloc, delta);
+		kbase_free_phy_pages_helper(reg->gpu_alloc, delta);
 		goto update_failed;
+	}
 
 done:
 	ret = 0;
@@ -3186,9 +3212,9 @@ struct kbase_va_region *kbase_jit_allocate(struct kbase_context *kctx,
 			kbase_jit_done_phys_increase(kctx, needed_pages);
 #endif /* MALI_JIT_PRESSURE_LIMIT_BASE */
 
-		kbase_gpu_vm_unlock_with_pmode_sync(kctx);
-
 		if (ret) {
+			bool vm_locked = true;
+
 			/*
 			 * An update to an allocation from the pool failed,
 			 * chances are slim a new allocation would fare any
@@ -3207,12 +3233,31 @@ struct kbase_va_region *kbase_jit_allocate(struct kbase_context *kctx,
 								 KBASE_JIT_REPORT_ON_ALLOC_OR_FREE);
 			}
 #endif /* MALI_JIT_PRESSURE_LIMIT_BASE */
-			mutex_lock(&kctx->jit_evict_lock);
+			/* Restore the pool state changed by kbase_jit_grow(). */
+			kbase_mem_evictable_mark_reclaim(reg->gpu_alloc);
+			reg->flags |= KBASE_REG_DONT_NEED;
+			reg->flags &= ~KBASE_REG_ACTIVE_JIT_ALLOC;
+			kbase_mem_shrink_cpu_mapping(kctx, reg, 0, reg->gpu_alloc->nents);
+			if (kbase_is_page_migration_enabled())
+				kbase_set_phy_alloc_page_status(kctx, reg->gpu_alloc, NOT_MOVABLE);
+
+			if (!mutex_trylock(&kctx->jit_evict_lock)) {
+				kbase_gpu_vm_unlock_with_pmode_sync(kctx);
+				vm_locked = false;
+				mutex_lock(&kctx->jit_evict_lock);
+			}
+			WARN_ON(!list_empty(&reg->gpu_alloc->evict_node));
+			list_add(&reg->gpu_alloc->evict_node, &kctx->evict_list);
+			atomic_add(reg->gpu_alloc->nents, &kctx->evict_nents);
 			list_move(&reg->jit_node, &kctx->jit_pool_head);
 			mutex_unlock(&kctx->jit_evict_lock);
+			if (vm_locked)
+				kbase_gpu_vm_unlock_with_pmode_sync(kctx);
 			reg = NULL;
 			goto end;
 		} else {
+			kbase_gpu_vm_unlock_with_pmode_sync(kctx);
+
 			/* A suitable JIT allocation existed on the evict list, so we need
 			 * to make sure that the NOT_MOVABLE property is cleared.
 			 */
@@ -3308,8 +3353,8 @@ struct kbase_va_region *kbase_jit_allocate(struct kbase_context *kctx,
 
 	reg->jit_usage_id = info->usage_id;
 	reg->jit_bin_id = info->bin_id;
-	/* Reinstate the active flag, covering cases where the region is from the eviction list */
-	reg->flags |= BASEP_MEM_ACTIVE_JIT_ALLOC;
+	/* Ensure recycled and newly allocated JIT regions are marked active. */
+	reg->flags |= KBASE_REG_ACTIVE_JIT_ALLOC;
 #if MALI_JIT_PRESSURE_LIMIT_BASE
 	if (info->flags & BASE_JIT_ALLOC_HEAP_INFO_IS_SIZE)
 		reg->flags = reg->flags | KBASE_REG_HEAP_INFO_IS_SIZE;

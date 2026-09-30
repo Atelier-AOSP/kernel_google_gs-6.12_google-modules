@@ -13,6 +13,7 @@
 #include "vs_dc_reg_be.h"
 #include "vs_dc_property.h"
 #include "vs_dc.h"
+#include "vs_dc_pre.h"
 #include "vs_trace.h"
 
 static bool data_extend_config_hw(struct dc_hw *hw, u8 hw_id, bool enable, const void *data)
@@ -114,12 +115,20 @@ static bool dma_config_check(const struct dc_hw *hw, u8 hw_id, const void *data,
 	const u32 ext_layer_ex = plane_info->layer_ext_ex;
 	const u32 fb_w = vs_plane_state->base.fb->width;
 	const u32 fb_h = vs_plane_state->base.fb->height;
-	const uint32_t src_w = state->src_w >> 16;
-	const uint32_t src_h = state->src_h >> 16;
-	const int32_t src_x = state->src_x >> 16;
-	const int32_t src_y = state->src_y >> 16;
+	const uint32_t src_w = drm_rect_width(&state->src) >> 16;
+	const uint32_t src_h = drm_rect_height(&state->src) >> 16;
+	const int32_t src_x = state->src.x1 >> 16;
+	const int32_t src_y = state->src.y1 >> 16;
+	const uint32_t dst_w = drm_rect_width(&state->dst);
+	const uint32_t dst_h = drm_rect_height(&state->dst);
+	const int32_t dst_x = state->dst.x1;
+	const int32_t dst_y = state->dst.y1;
 
 	const struct drm_vs_dma *dma = data;
+	const struct vs_dc_info *info = hw->info;
+	struct drm_framebuffer *fb = vs_plane_state->base.fb;
+
+	int ret = 0;
 
 	if ((dma->mode == VS_DMA_NORMAL) || (dma->mode == VS_DMA_ONE_ROI)) {
 		dev_err(hw->dev,
@@ -147,7 +156,7 @@ static bool dma_config_check(const struct dc_hw *hw, u8 hw_id, const void *data,
 			dev_err(hw->dev, "%s not support layer two ROI.\n", __func__);
 			return false;
 		}
-		if (src_w != state->crtc_w || src_h != state->crtc_h ||
+		if (src_w != dst_w || src_h != dst_h ||
 		    dma->in_rect.w != dma->out_rect.w || dma->in_rect.h != dma->out_rect.h) {
 			dev_err(hw->dev, "%s Two ROI mode does not support scale.\n", __func__);
 			return false;
@@ -175,7 +184,7 @@ static bool dma_config_check(const struct dc_hw *hw, u8 hw_id, const void *data,
 				__func__);
 			return false;
 		}
-		if (fb_w != state->crtc_w || fb_h != state->crtc_h) {
+		if (fb_w != dst_w || fb_h != dst_h) {
 			dev_err(hw->dev, "%s Skip ROI mode does not support scale.\n", __func__);
 			return false;
 		}
@@ -196,8 +205,8 @@ static bool dma_config_check(const struct dc_hw *hw, u8 hw_id, const void *data,
 				__func__);
 			return false;
 		}
-		if (vs_plane_state->base.fb->width != state->crtc_w ||
-		    vs_plane_state->base.fb->height != state->crtc_h ||
+		if (vs_plane_state->base.fb->width != dst_w ||
+		    vs_plane_state->base.fb->height != dst_h ||
 		    vs_plane_state->fb_ext->width != dma->out_rect.w ||
 		    vs_plane_state->fb_ext->height != dma->out_rect.h) {
 			dev_err(hw->dev, "%s Extend layer DMA mode does not support scale.\n",
@@ -215,7 +224,7 @@ static bool dma_config_check(const struct dc_hw *hw, u8 hw_id, const void *data,
 				__func__);
 			return false;
 		}
-		if (src_w != state->crtc_w || src_h != state->crtc_h ||
+		if (src_w != dst_w || src_h != dst_h ||
 		    dma->in_rect.w != dma->out_rect.w || dma->in_rect.h != dma->out_rect.h) {
 			dev_err(hw->dev, "%s layer extend DMA mode does not support scale\n",
 				__func__);
@@ -240,28 +249,41 @@ static bool dma_config_check(const struct dc_hw *hw, u8 hw_id, const void *data,
 	if (dma->mode == VS_DMA_TWO_ROI || dma->mode == VS_DMA_EXT_LAYER ||
 	    dma->mode == VS_DMA_EXT_LAYER_EX) {
 		if (roi_y_gap == 16) {
-			if ((dma->out_rect.x <= (state->crtc_x + state->crtc_w) &&
-			     dma->out_rect.y <= (state->crtc_y + state->crtc_h)) &&
-			    (state->crtc_x <= dma->out_rect.x &&
-			     state->crtc_y <= (dma->out_rect.y + dma->out_rect.h))) {
+			if ((dma->out_rect.x <= (dst_x + dst_w) &&
+			     dma->out_rect.y <= (dst_y + dst_h)) &&
+			    (dst_x <= dma->out_rect.x &&
+			     dst_y <= (dma->out_rect.y + dma->out_rect.h))) {
 				dev_err(hw->dev, "%s The two display rect is overlap.\n", __func__);
 				return false;
 			}
 
-			if (abs((state->crtc_y + state->crtc_h) - dma->out_rect.y) <= 16 ||
-			    abs((dma->out_rect.y + dma->out_rect.h) - state->crtc_y) <= 16) {
+			if (abs((dst_y + dst_h) - dma->out_rect.y) <= 16 ||
+			    abs((dma->out_rect.y + dma->out_rect.h) - dst_y) <= 16) {
 				dev_err(hw->dev, "%s The vertical gap < 16.\n", __func__);
 				return false;
 			}
 		} else {
-			if (!(dma->out_rect.y > (state->crtc_y + state->crtc_h) ||
-			      state->crtc_y > (dma->out_rect.y + dma->out_rect.h))) {
+			if (!(dma->out_rect.y > (dst_y + dst_h) ||
+			      dst_y > (dma->out_rect.y + dma->out_rect.h))) {
 				dev_err(hw->dev, "%s The layer ROI gap < 0\n", __func__);
 				return false;
 			}
 		}
 	}
 
+	/* check roi format constraint*/
+	if (info->format_limit) {
+		if (dma->mode == VS_DMA_TWO_ROI || dma->mode == VS_DMA_EXT_LAYER_EX ||
+		    dma->mode == VS_DMA_SKIP_ROI) {
+			ret = check_roi_offset_align(fb, info, dma->in_rect.x,
+						     dma->in_rect.y);
+			ret = ret | check_format_limit(fb, info, dma->in_rect.w,
+						       dma->in_rect.h, ROI);
+
+			if (ret)
+				return false;
+		}
+	}
 	return true;
 }
 

@@ -95,8 +95,6 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "proc_stats.h"
 #endif
 
-#include "pdump_km.h"
-
 #define PMR_FLAG_INTERNAL_SPARSE_ALLOC        (1 << 0)
 #define PMR_FLAG_INTERNAL_NO_LAYOUT_CHANGE    (1 << 1)
 #define PMR_FLAG_INTERNAL_DEFER_FREE          (1 << 2)
@@ -818,6 +816,25 @@ _FactoryUnlock(const PMR_IMPL_FUNCTAB *psFuncTable)
 	}
 }
 
+#if !defined(PVRSRV_USE_LOCKLESS_PMR_ZOMBIE_LIST)
+#define _ZombieListLock(devNode, flags) \
+	OSSpinLockAcquire((devNode)->hPMRZombieListLock, flags)
+
+#define _ZombieListUnlock(devNode, flags) \
+	OSSpinLockRelease((devNode)->hPMRZombieListLock, flags)
+
+static INLINE void _AddToZombieList(PVRSRV_DEVICE_NODE *psDevNode,
+                                    DLLIST_NODE *psNode)
+{
+	OS_SPINLOCK_FLAGS uiLockFlags;
+
+	_ZombieListLock(psDevNode, uiLockFlags);
+	dllist_add_to_tail(&psDevNode->sPMRZombieList, psNode);
+	psDevNode->uiPMRZombieCount++;
+	_ZombieListUnlock(psDevNode, uiLockFlags);
+}
+#endif
+
 static IMG_BOOL _IsDeviceOnAndOperating(PVRSRV_DEVICE_NODE *psDevNode)
 {
 	PVRSRV_ERROR eError;
@@ -956,7 +973,6 @@ _DeviceImportEnqueueZombie(PMR_DEVICE_IMPORT *psImport)
 	PVR_ASSERT(_DeviceImportBitmapIsSet(psImport->psParent, psImport->psDevNode));
 	PMRLockHeldAssert(psImport->psParent);
 
-
 	if (!_IsDeviceOnAndOperating(psImport->psDevNode))
 	{
 		_DeviceImportFreeImportZombie(psImport);
@@ -967,11 +983,7 @@ _DeviceImportEnqueueZombie(PMR_DEVICE_IMPORT *psImport)
 	llist_add(&psImport->sHeader.sLLZombieNode, &psImport->psDevNode->sPMRZombieList);
 	OSAtomicIncrement(&psImport->psDevNode->uiPMRZombieCount);
 #else
-	_ZombieListLock(psImport->psDevNode);
-	dllist_add_to_tail(&psImport->psDevNode->sPMRZombieList,
-	                   &psImport->sHeader.sZombieNode);
-	psImport->psDevNode->uiPMRZombieCount++;
-	_ZombieListUnlock(psImport->psDevNode);
+	_AddToZombieList(psImport->psDevNode, &psImport->sHeader.sZombieNode);
 #endif
 
 	return IMG_TRUE;
@@ -1189,26 +1201,20 @@ _UnrefAndMaybeDestroy(PMR *psPMR, IMG_UINT32 uiRefCount)
 		llist_add(&psPMR->sHeader.sLLZombieNode, &psDevNode->sPMRZombieList);
 		OSAtomicIncrement(&psDevNode->uiPMRZombieCount);
 #else
-		_ZombieListLock(psDevNode);
 
 		_IntFlagSet(psPMR, PMR_FLAG_INTERNAL_IS_ZOMBIE_PMR);
 
-		dllist_add_to_tail(&psDevNode->sPMRZombieList, &psPMR->sHeader.sZombieNode);
-		psDevNode->uiPMRZombieCount++;
-
 		/* PMR pages are accounted by the driver/process stats. Those stats
 		 * are available on page level hence they need to be adjusted by
-		 * the factories. This is done by the pfnZombify callback.
-		 * Operation needs to be done while holding hPMRZombieListLock
-		 * to prevent CleanupThread from freeing pages while memory stats
-		 * accounting is ongoing. */
+		 * the factories. This is done by the pfnZombify callback. */
 		if (psPMR->psFuncTab->pfnZombify != NULL)
 		{
 			eError = psPMR->psFuncTab->pfnZombify(psPMR->pvFlavourData, psPMR);
 			PVR_LOG_IF_ERROR(eError, "pfnZombify");
 		}
 
-		_ZombieListUnlock(psDevNode);
+		/* Defer freeing the PMR until the Firmware invalidates the caches. */
+		_AddToZombieList(psDevNode, &psPMR->sHeader.sZombieNode);
 #endif
 	}
 exit_:
@@ -1262,10 +1268,7 @@ _ProcessZombiePages(void* pvFactoryZombiePages, PMR_ZOMBIE_PAGES* psPMRZombiePag
 		          &psDevNode->sPMRZombieList);
 			OSAtomicIncrement(&psDevNode->uiPMRZombieCount);
 #else
-			OSLockAcquire(psDevNode->hPMRZombieListLock);
-			dllist_add_to_tail(&psDevNode->sPMRZombieList, &psPMRZombiePagesWrapper->sHeader.sZombieNode);
-			psDevNode->uiPMRZombieCount++;
-			OSLockRelease(psDevNode->hPMRZombieListLock);
+			_AddToZombieList(psDevNode, &psPMRZombiePagesWrapper->sHeader.sZombieNode);
 #endif
 		}
 	}
@@ -1325,6 +1328,10 @@ static PVRSRV_ERROR _PmrZombieCleanup(void *pvData)
 
 	do
 	{
+#if !defined(PVRSRV_USE_LOCKLESS_PMR_ZOMBIE_LIST)
+		OS_SPINLOCK_FLAGS uiLockFlags;
+#endif
+
 		psNode = dllist_get_next_node(&psCleanupItem->sZombieList);
 		if (psNode == NULL)
 		{
@@ -1335,9 +1342,9 @@ static PVRSRV_ERROR _PmrZombieCleanup(void *pvData)
 #if defined(PVRSRV_USE_LOCKLESS_PMR_ZOMBIE_LIST)
 		OSAtomicDecrement(&psCleanupItem->psDevNode->uiPMRZombieCountInCleanup);
 #else
-		_ZombieListLock(psCleanupItem->psDevNode);
+		_ZombieListLock(psCleanupItem->psDevNode, uiLockFlags);
 		psCleanupItem->psDevNode->uiPMRZombieCountInCleanup--;
-		_ZombieListUnlock(psCleanupItem->psDevNode);
+		_ZombieListUnlock(psCleanupItem->psDevNode, uiLockFlags);
 #endif
 
 		switch (PMR_GetZombieTypeFromNode(psNode))
@@ -1396,7 +1403,11 @@ static PVRSRV_ERROR _PmrZombieCleanup(void *pvData)
 
 	if (uiRetryCount)
 	{
+#if !defined(PVRSRV_USE_LOCKLESS_PMR_ZOMBIE_LIST)
+		OS_SPINLOCK_FLAGS uiLockFlags;
+#endif
 		eError = PVRSRV_ERROR_RETRY;
+
 		/* Add the retry items back to this cleanup item for when the
 		 * cleanup item is retried. Oldest items will reside at the head of
 		 * the list. The cleanup item will be placed at the back of the cleanup
@@ -1405,9 +1416,9 @@ static PVRSRV_ERROR _PmrZombieCleanup(void *pvData)
 #if defined(PVRSRV_USE_LOCKLESS_PMR_ZOMBIE_LIST)
 		OSAtomicAdd(&psCleanupItem->psDevNode->uiPMRZombieCountInCleanup, uiRetryCount);
 #else
-		_ZombieListLock(psCleanupItem->psDevNode);
+		_ZombieListLock(psCleanupItem->psDevNode, uiLockFlags);
 		psCleanupItem->psDevNode->uiPMRZombieCountInCleanup += uiRetryCount;
-		_ZombieListUnlock(psCleanupItem->psDevNode);
+		_ZombieListUnlock(psCleanupItem->psDevNode, uiLockFlags);
 #endif
 	}
 	else
@@ -1418,11 +1429,36 @@ static PVRSRV_ERROR _PmrZombieCleanup(void *pvData)
 	return eError;
 }
 
+static INLINE void _RetrieveZombieStats(PPVRSRV_DEVICE_NODE psDevNode,
+                                        IMG_UINT32 *puiPMRZombieCountInQueue,
+                                        IMG_UINT32 *puiPMRZombieCountInCleanup)
+{
+	if (puiPMRZombieCountInQueue != NULL)
+	{
+#if defined(PVRSRV_USE_LOCKLESS_PMR_ZOMBIE_LIST)
+		*puiPMRZombieCountInQueue = OSAtomicRead(&psDevNode->uiPMRZombieCount);
+#else
+		*puiPMRZombieCountInQueue = psDevNode->uiPMRZombieCount;
+#endif
+	}
+
+	if (puiPMRZombieCountInCleanup != NULL)
+	{
+#if defined(PVRSRV_USE_LOCKLESS_PMR_ZOMBIE_LIST)
+		*puiPMRZombieCountInCleanup = OSAtomicRead(&psDevNode->uiPMRZombieCountInCleanup);
+#else
+		*puiPMRZombieCountInCleanup = psDevNode->uiPMRZombieCountInCleanup;
+#endif
+	}
+}
+
 IMG_BOOL PMRQueueZombiesForCleanup(PPVRSRV_DEVICE_NODE psDevNode)
 {
 	PVRSRV_DATA *psPVRSRVData = PVRSRVGetPVRSRVData();
 	PMR_ZOMBIE_CLEANUP_ITEM *psCleanupItem;
-
+#if !defined(PVRSRV_USE_LOCKLESS_PMR_ZOMBIE_LIST)
+	OS_SPINLOCK_FLAGS uiLockFlags;
+#endif
 	/* Don't defer the freeing if we are currently unloading the driver
 	 * or if the sync has been destroyed */
 	if (psPVRSRVData->bUnload || psDevNode->psMMUCacheSyncPrim == NULL)
@@ -1435,22 +1471,11 @@ IMG_BOOL PMRQueueZombiesForCleanup(PPVRSRV_DEVICE_NODE psDevNode)
 	{
 		return IMG_FALSE;
 	}
-#else
-	_ZombieListLock(psDevNode);
-
-	if (dllist_is_empty(&psDevNode->sPMRZombieList))
-	{
-		_ZombieListUnlock(psDevNode);
-		return IMG_FALSE;
-	}
 #endif
 
 	psCleanupItem = OSAllocMem(sizeof(*psCleanupItem));
 	if (psCleanupItem == NULL)
 	{
-#if !defined(PVRSRV_USE_LOCKLESS_PMR_ZOMBIE_LIST)
-		_ZombieListUnlock(psDevNode);
-#endif
 		return IMG_FALSE;
 	}
 
@@ -1480,17 +1505,57 @@ IMG_BOOL PMRQueueZombiesForCleanup(PPVRSRV_DEVICE_NODE psDevNode)
 	OSAtomicAdd(&psDevNode->uiPMRZombieCountInCleanup,
 	            OSAtomicExchange(&psDevNode->uiPMRZombieCount, 0));
 #else
+	_ZombieListLock(psDevNode, uiLockFlags);
+
+	if (dllist_is_empty(&psDevNode->sPMRZombieList))
+	{
+		_ZombieListUnlock(psDevNode, uiLockFlags);
+		OSFreeMem(psCleanupItem);
+
+		return IMG_FALSE;
+	}
 	/* This moves the zombie list to the cleanup item. */
 	dllist_replace_head(&psDevNode->sPMRZombieList, &psCleanupItem->sZombieList);
 	psDevNode->uiPMRZombieCountInCleanup += psDevNode->uiPMRZombieCount;
 	psDevNode->uiPMRZombieCount = 0;
 
-	OSLockRelease(psDevNode->hPMRZombieListLock);
+	_ZombieListUnlock(psDevNode, uiLockFlags);
 #endif
 
 	PVRSRVCleanupThreadAddWork(psDevNode, &psCleanupItem->sCleanupThreadFn);
 
 	return IMG_TRUE;
+}
+
+PVRSRV_ERROR
+PMRQueueZombiesForCleanupAndInvalidateMMUCaches(PPVRSRV_DEVICE_NODE psDevNode,
+                                                IMG_BOOL *bZombiesQueued)
+{
+	PVRSRV_ERROR eError;
+
+	PVR_ASSERT(psDevNode != NULL);
+	PVR_ASSERT(bZombiesQueued != NULL);
+	PVR_ASSERT(psDevNode->pfnMMUCacheInvalidateKickAndWait != NULL);
+
+	*bZombiesQueued = PMRQueueZombiesForCleanup(psDevNode);
+	if (!*bZombiesQueued)
+	{
+		return PVRSRV_OK;
+	}
+
+	eError = psDevNode->pfnMMUCacheInvalidateKickAndWait(psDevNode,
+	                                                     MMU_CACHE_INVAL_FLAGS_FORCE_ALL_CTX);
+	if (PVRSRVIsRetryError(eError))
+	{
+		/* Sanitise possible CCB full return to just retry */
+		return PVRSRV_ERROR_RETRY;
+	}
+	if (eError != PVRSRV_OK && eError != PVRSRV_ERROR_TIMEOUT)
+	{
+		PVR_LOG_ERROR(eError, "pfnMMUCacheInvalidateKickAndWait");
+	}
+
+	return eError;
 }
 
 void
@@ -1512,6 +1577,27 @@ PMRMarkForDeferFree(PMR *psPMR)
 	 * and pdump-playback buffer life times match */
 	PVR_UNREFERENCED_PARAMETER(psPMR);
 #endif /* !defined(PDUMP) */
+}
+
+void PMRGetZombieStats(PPVRSRV_DEVICE_NODE psDevNode,
+                       IMG_UINT32 *puiPMRZombieCountInQueue,
+                       IMG_UINT32 *puiPMRZombieCountInCleanup)
+{
+#if defined(PVRSRV_USE_LOCKLESS_PMR_ZOMBIE_LIST)
+	_RetrieveZombieStats(psDevNode,
+	                     puiPMRZombieCountInQueue,
+	                     puiPMRZombieCountInCleanup);
+#else
+	OS_SPINLOCK_FLAGS uiLockFlags;
+
+	_ZombieListLock(psDevNode, uiLockFlags);
+
+	_RetrieveZombieStats(psDevNode,
+	                     puiPMRZombieCountInQueue,
+	                     puiPMRZombieCountInCleanup);
+
+	_ZombieListUnlock(psDevNode, uiLockFlags);
+#endif
 }
 
 static INLINE IMG_BOOL _PMRIsSparse(PMR *psPMR)
@@ -2234,7 +2320,7 @@ _PMRLogicalOffsetToPhysicalOffset(const PMR *psPMR,
                                   IMG_UINT32 ui32NumOfPages,
                                   IMG_DEVMEM_OFFSET_T uiLogicalOffset,
                                   IMG_DEVMEM_OFFSET_T *puiPhysicalOffset,
-                                  IMG_UINT32 *pui32BytesRemain,
+                                  IMG_DEVMEM_SIZE_T *puiBytesRemain,
                                   IMG_BOOL *bValid)
 {
 	PMR_MAPPING_TABLE *psMappingTable = psPMR->psMappingTable;
@@ -2251,7 +2337,7 @@ _PMRLogicalOffsetToPhysicalOffset(const PMR *psPMR,
 	{
 		/* Fast path the common case, as logical and physical offsets are
 		 * equal we assume the ui32NumOfPages span is also valid */
-		*pui32BytesRemain = TRUNCATE_64BITS_TO_32BITS(psPMR->uiLogicalSize - uiOffset);
+		*puiBytesRemain = TRUNCATE_64BITS_TO_SIZE_T(psPMR->uiLogicalSize - uiOffset);
 		puiPhysicalOffset[0] = uiOffset;
 		bValid[0] = IMG_TRUE;
 
@@ -2272,7 +2358,7 @@ _PMRLogicalOffsetToPhysicalOffset(const PMR *psPMR,
 		for (idx = 0; idx < ui32NumOfPages; idx++)
 		{
 			IMG_UINT32 uiTranslation;
-			const IMG_UINT64 uiChunkSize = psMappingTable->uiChunkSize;
+			const IMG_UINT32 uiChunkSize = psMappingTable->uiChunkSize;
 
 			ui64ChunkIndex = OSDivide64By32Rem(
 					uiOffset,
@@ -2298,12 +2384,12 @@ _PMRLogicalOffsetToPhysicalOffset(const PMR *psPMR,
 			else
 			{
 				bValid[idx] = IMG_TRUE;
-				puiPhysicalOffset[idx] = uiTranslation * uiChunkSize + ui32Remain;
+				puiPhysicalOffset[idx] = (IMG_UINT64) uiTranslation * uiChunkSize + ui32Remain;
 			}
 
 			if (idx == 0)
 			{
-				*pui32BytesRemain = TRUNCATE_64BITS_TO_32BITS(uiChunkSize - ui32Remain);
+				*puiBytesRemain = TRUNCATE_64BITS_TO_SIZE_T(uiChunkSize - ui32Remain);
 				/* initial offset may not be page aligned, round down */
 				uiOffset &= ~(uiPageSize-1);
 			}
@@ -2414,7 +2500,7 @@ PMR_ReadBytes(PMR *psPMR,
 
 	while (uiBytesCopied != uiBufSz)
 	{
-		IMG_UINT32 ui32Remain;
+		IMG_DEVMEM_SIZE_T uiRemain;
 		size_t uiBytesToCopy;
 		size_t uiRead;
 		IMG_BOOL bValid;
@@ -2424,14 +2510,14 @@ PMR_ReadBytes(PMR *psPMR,
 		                                           1,
 		                                           uiLogicalOffset,
 		                                           &uiPhysicalOffset,
-		                                           &ui32Remain,
+		                                           &uiRemain,
 		                                           &bValid);
 		PVR_LOG_RETURN_IF_ERROR(eError, "_PMRLogicalOffsetToPhysicalOffset");
 
 		/* Copy till either then end of the chunk or end
 		 * of the buffer
 		 */
-		uiBytesToCopy = MIN(uiBufSz - uiBytesCopied, ui32Remain);
+		uiBytesToCopy = MIN(uiBufSz - uiBytesCopied, uiRemain);
 
 		if (bValid)
 		{
@@ -2561,7 +2647,7 @@ PMR_WriteBytes(PMR *psPMR,
 
 	if (uiLogicalOffset + uiBufSz > psPMR->uiLogicalSize)
 	{
-		uiBufSz = TRUNCATE_64BITS_TO_32BITS(psPMR->uiLogicalSize - uiLogicalOffset);
+		uiBufSz = TRUNCATE_64BITS_TO_SIZE_T(psPMR->uiLogicalSize - uiLogicalOffset);
 	}
 	PVR_ASSERT(uiBufSz > 0);
 	PVR_ASSERT(uiBufSz <= psPMR->uiLogicalSize);
@@ -2575,7 +2661,7 @@ PMR_WriteBytes(PMR *psPMR,
 
 	while (uiBytesCopied != uiBufSz)
 	{
-		IMG_UINT32 ui32Remain;
+		IMG_DEVMEM_SIZE_T uiRemain;
 		size_t uiBytesToCopy;
 		size_t uiWrite;
 		IMG_BOOL bValid;
@@ -2585,13 +2671,13 @@ PMR_WriteBytes(PMR *psPMR,
 		                                           1,
 		                                           uiLogicalOffset,
 		                                           &uiPhysicalOffset,
-		                                           &ui32Remain,
+		                                           &uiRemain,
 		                                           &bValid);
 		PVR_LOG_RETURN_IF_ERROR(eError, "_PMRLogicalOffsetToPhysicalOffset");
 
 		/* Copy till either then end of the chunk or end of the buffer
 		 */
-		uiBytesToCopy = MIN(uiBufSz - uiBytesCopied, ui32Remain);
+		uiBytesToCopy = MIN(uiBufSz - uiBytesCopied, uiRemain);
 
 		if (bValid)
 		{
@@ -2813,6 +2899,14 @@ PMR_IsGpuMultiMapped(PMR *psPMR)
 	return psPMR->iAssociatedResCount > 1;
 }
 
+IMG_INT32
+PMR_GetGpuMapCount(PMR *psPMR)
+{
+	PVR_ASSERT(psPMR != NULL);
+	PMRLockHeldAssert(psPMR);
+	return psPMR->iAssociatedResCount;
+}
+
 #if defined(SUPPORT_LINUX_OSPAGE_MIGRATION)
 void
 PMRLinkGPUMapping(PMR *psPMR, DLLIST_NODE *psMappingNode)
@@ -2919,6 +3013,7 @@ IMG_BOOL
 PMR_SetExclusiveUse(PMR *psPMR, IMG_BOOL bFlag)
 {
 	PVR_ASSERT(psPMR != NULL);
+	PMRLockHeldAssert(psPMR);
 
 	if (bFlag)
 	{
@@ -2929,6 +3024,15 @@ PMR_SetExclusiveUse(PMR *psPMR, IMG_BOOL bFlag)
 		_IntFlagClr(psPMR, PMR_FLAG_INTERNAL_IS_EXCLUSIVE);
 		return IMG_TRUE;
 	}
+}
+
+IMG_BOOL
+PMR_IsExclusiveUse(PMR *psPMR)
+{
+	PVR_ASSERT(psPMR != NULL);
+	PMRLockHeldAssert(psPMR);
+
+	return _IntFlagIsSet(psPMR, PMR_FLAG_INTERNAL_IS_EXCLUSIVE);
 }
 
 /* Function that alters the mutability property
@@ -2987,9 +3091,9 @@ PMR_IsOffsetValid(const PMR *psPMR,
                   IMG_BOOL *pbValid)
 {
 	IMG_DEVMEM_OFFSET_T auiPhysicalOffset[PMR_MAX_TRANSLATION_STACK_ALLOC];
-	IMG_UINT32 aui32BytesRemain[PMR_MAX_TRANSLATION_STACK_ALLOC];
+	IMG_DEVMEM_SIZE_T auiBytesRemain[PMR_MAX_TRANSLATION_STACK_ALLOC];
 	IMG_DEVMEM_OFFSET_T *puiPhysicalOffset = auiPhysicalOffset;
-	IMG_UINT32 *pui32BytesRemain = aui32BytesRemain;
+	IMG_DEVMEM_SIZE_T *puiBytesRemain = auiBytesRemain;
 	PVRSRV_ERROR eError = PVRSRV_OK;
 
 	PVR_ASSERT(psPMR != NULL);
@@ -3000,8 +3104,8 @@ PMR_IsOffsetValid(const PMR *psPMR,
 		puiPhysicalOffset = OSAllocMem(ui32NumOfPages * sizeof(IMG_DEVMEM_OFFSET_T));
 		PVR_GOTO_IF_NOMEM(puiPhysicalOffset, eError, e0);
 
-		pui32BytesRemain = OSAllocMem(ui32NumOfPages * sizeof(IMG_UINT32));
-		PVR_GOTO_IF_NOMEM(pui32BytesRemain, eError, e0);
+		puiBytesRemain = OSAllocMem(ui32NumOfPages * sizeof(*puiBytesRemain));
+		PVR_GOTO_IF_NOMEM(puiBytesRemain, eError, e0);
 	}
 
 	eError = _PMRLogicalOffsetToPhysicalOffset(psPMR,
@@ -3009,7 +3113,7 @@ PMR_IsOffsetValid(const PMR *psPMR,
 	                                           ui32NumOfPages,
 	                                           uiLogicalOffset,
 	                                           puiPhysicalOffset,
-	                                           pui32BytesRemain,
+	                                           puiBytesRemain,
 	                                           pbValid);
 	PVR_LOG_IF_ERROR(eError, "_PMRLogicalOffsetToPhysicalOffset");
 
@@ -3019,9 +3123,9 @@ e0:
 		OSFreeMem(puiPhysicalOffset);
 	}
 
-	if (pui32BytesRemain != aui32BytesRemain && pui32BytesRemain != NULL)
+	if (puiBytesRemain != auiBytesRemain && puiBytesRemain != NULL)
 	{
-		OSFreeMem(pui32BytesRemain);
+		OSFreeMem(puiBytesRemain);
 	}
 
 	return eError;
@@ -3110,8 +3214,57 @@ PMR_IsExportable(const PMR *psPMR)
 {
 	PVR_ASSERT(psPMR != NULL);
 
+	/*
+	 * Exporting a PMR which was originally created from an imported DmaBuf
+	 * or EXTMEM is not supported.
+	 */
+	if (PMR_GetType(psPMR) ==  PMR_TYPE_DMABUF ||
+	    PMR_GetType(psPMR) ==  PMR_TYPE_EXTMEM)
+	{
+		PVR_DPF((PVR_DBG_ERROR,
+		         "%s: PMRs that wrap external memory cannot be exported. "
+		         "psPMR->eFlavour = %d",
+		         __func__,
+		         PMR_GetType(psPMR)));
+		return PVRSRV_ERROR_PMR_WRONG_PMR_TYPE;
+	}
+
+#if !defined(PVR_ENABLE_DMABUF_UPSTREAM_COMPAT)
+	/* To avoid mismatches in usage expectations by third-party upstream
+	 * drivers, a PMR that is read-only or write-only should not be
+	 * exported as a GEM object or dma_buf.
+	 */
+	if (!(IS_PMR_READABLE(psPMR->uiFlags) &&
+	      IS_PMR_WRITEABLE(psPMR->uiFlags)))
+	{
+		PVR_DPF((PVR_DBG_ERROR, "%s: Read-only or write-only PMR cannot be exported. "
+		         "ui64PMRFlags = 0x%" PVRSRV_MEMALLOCFLAGS_FMTSPEC,
+		         __func__,
+		         psPMR->uiFlags));
+		return PVRSRV_ERROR_INVALID_FLAGS;
+	}
+#endif
+
+	/*
+	 * Some device nodes might not support exporting PMRs (host-mem, for example)
+	 */
+	if (PMR_DeviceNode(psPMR)->pfnValidateExportableFlags == NULL)
+	{
+		PVR_DPF((PVR_DBG_ERROR, "%s: PMR device node does not support exporting PMRs.",
+		         __func__));
+		return PVRSRV_ERROR_PMR_NOT_PERMITTED;
+	}
+
+	/*
+	 * Check for flag compatibility, some flags are not compatible with exporting PMRs
+	 */
 	if (!PMR_DeviceNode(psPMR)->pfnValidateExportableFlags(psPMR->uiFlags))
 	{
+		PVR_DPF((PVR_DBG_ERROR,
+		         "%s: PMRs that wrap external memory cannot be exported. "
+		         "psPMR->eFlavour = %d",
+		         __func__,
+		         PMR_GetType(psPMR)));
 		return PVRSRV_ERROR_INVALID_FLAGS;
 	}
 
@@ -3202,7 +3355,7 @@ PMR_DevPhysAddr(const PMR *psPMR,
                 IMG_BOOL *pbValid,
                 PMR_PHYSADDRMODE_TYPE uiPMRUsage)
 {
-	IMG_UINT32 ui32Remain;
+	IMG_DEVMEM_SIZE_T uiRemain;
 	PVRSRV_ERROR eError = PVRSRV_OK;
 	IMG_DEVMEM_OFFSET_T auiPhysicalOffset[PMR_MAX_TRANSLATION_STACK_ALLOC];
 	IMG_DEVMEM_OFFSET_T *puiPhysicalOffset = auiPhysicalOffset;
@@ -3236,7 +3389,7 @@ PMR_DevPhysAddr(const PMR *psPMR,
 	                                           ui32NumOfPages,
 	                                           uiLogicalOffset,
 	                                           puiPhysicalOffset,
-	                                           &ui32Remain,
+	                                           &uiRemain,
 	                                           pbValid);
 	PVR_LOG_GOTO_IF_ERROR(eError, "_PMRLogicalOffsetToPhysicalOffset", FreeOffsetArray);
 
@@ -3463,35 +3616,115 @@ e0:
 	return eError;
 }
 
-PVRSRV_ERROR PMR_ChangeSparseMem(PMR *psPMR,
+PVRSRV_ERROR PMR_GrowSparseMem(PMR *psPMR,
                                  IMG_UINT32 ui32AllocPageCount,
-                                 IMG_UINT32 *pai32AllocIndices,
-                                 IMG_UINT32 ui32FreePageCount,
-                                 IMG_UINT32 *pai32FreeIndices,
-                                 IMG_UINT32 uiSparseFlags)
+                                 IMG_UINT32 *pai32AllocIndices)
 {
 	PVRSRV_ERROR eError;
 
 	PMRLockPMR(psPMR);
-
-	eError = PMR_ChangeSparseMemUnlocked(psPMR,
-	                                     ui32AllocPageCount,
-	                                     pai32AllocIndices,
-	                                     ui32FreePageCount,
-	                                     pai32FreeIndices,
-	                                     uiSparseFlags);
-
+	eError = PMR_GrowSparseMemUnlocked(psPMR, ui32AllocPageCount, pai32AllocIndices);
 	PMRUnlockPMR(psPMR);
 
 	return eError;
 }
 
-PVRSRV_ERROR PMR_ChangeSparseMemUnlocked(PMR *psPMR,
-                                 IMG_UINT32 ui32AllocPageCount,
-                                 IMG_UINT32 *pai32AllocIndices,
+PVRSRV_ERROR PMR_ShrinkSparseMem(PMR *psPMR,
                                  IMG_UINT32 ui32FreePageCount,
-                                 IMG_UINT32 *pai32FreeIndices,
-                                 IMG_UINT32 uiSparseFlags)
+                                 IMG_UINT32 *pai32FreeIndices)
+{
+	PVRSRV_ERROR eError;
+
+	PMRLockPMR(psPMR);
+	eError = PMR_ShrinkSparseMemUnlocked(psPMR, ui32FreePageCount, pai32FreeIndices);
+	PMRUnlockPMR(psPMR);
+
+	return eError;
+}
+
+PVRSRV_ERROR PMR_GrowSparseMemUnlocked(PMR *psPMR,
+                                       IMG_UINT32 ui32AllocPageCount,
+                                       IMG_UINT32 *pai32AllocIndices)
+{
+	PVRSRV_ERROR eError;
+	PMR_IMPL_ZOMBIEPAGES pvZombiePages = NULL;
+
+	if (PMR_IsMemLayoutFixed(psPMR) || PMR_IsClientCpuMapped(psPMR))
+	{
+		PVR_DPF((PVR_DBG_ERROR,
+				"%s: This PMR layout cannot be changed - PMR_IsMemLayoutFixed()=%c, _PMR_IsClientCpuMapped()=%c",
+				__func__,
+				PMR_IsMemLayoutFixed(psPMR) ? 'Y' : 'n',
+				PMR_IsClientCpuMapped(psPMR) ? 'Y' : 'n'));
+		return PVRSRV_ERROR_PMR_NOT_PERMITTED;
+	}
+
+	if (NULL == psPMR->psFuncTab->pfnChangeSparseMem)
+	{
+		PVR_DPF((PVR_DBG_ERROR, "%s: This type of sparse PMR cannot be changed.", __func__));
+		return PVRSRV_ERROR_NOT_IMPLEMENTED;
+	}
+
+	eError = psPMR->psFuncTab->pfnChangeSparseMem(psPMR->pvFlavourData,
+	                                              psPMR,
+	                                              ui32AllocPageCount,
+	                                              pai32AllocIndices,
+	                                              &pvZombiePages,
+	                                              SPARSE_CHANGEOP_GROW);
+
+	if (eError != PVRSRV_OK)
+	{
+#if defined(PVRSRV_ENABLE_PROCESS_STATS)
+		if (eError == PVRSRV_ERROR_PMR_FAILED_TO_ALLOC_PAGES)
+		{
+			PVRSRVStatsUpdateOOMStat(NULL,
+									 PMR_DeviceNode(psPMR),
+									 PVRSRV_DEVICE_STAT_TYPE_OOM_PHYSMEM_COUNT,
+									 OSGetCurrentClientProcessIDKM());
+		}
+#endif
+		PVR_LOG_GOTO_ERROR(eError, "pfnChangeSparseMem", returnErr);
+	}
+
+	PVR_ASSERT(pvZombiePages == NULL);
+
+#if defined(PDUMP)
+	{
+		IMG_BOOL bInitialise = IMG_FALSE;
+		IMG_UINT8 ui8InitValue = 0;
+
+		if (PVRSRV_CHECK_ZERO_ON_ALLOC(PMR_Flags(psPMR)))
+		{
+			bInitialise = IMG_TRUE;
+		}
+		else if (PVRSRV_CHECK_POISON_ON_ALLOC(PMR_Flags(psPMR)))
+		{
+			ui8InitValue = (IMG_UINT8)PVRSRV_POISON_ON_ALLOC_VALUE;
+			bInitialise = IMG_TRUE;
+		}
+
+		PDumpPMRChangeSparsePMR(psPMR,
+		                        IMG_PAGE2BYTES32(psPMR->uiLog2ContiguityGuarantee),
+		                        ui32AllocPageCount,
+		                        pai32AllocIndices,
+		                        0,
+		                        NULL,
+		                        bInitialise,
+		                        ui8InitValue,
+		                        &psPMR->hPDumpAllocHandle);
+	}
+#endif
+
+	return PVRSRV_OK;
+
+returnErr:
+	return eError;
+}
+
+
+PVRSRV_ERROR PMR_ShrinkSparseMemUnlocked(PMR *psPMR,
+                                         IMG_UINT32 ui32FreePageCount,
+                                         IMG_UINT32 *pai32FreeIndices)
 {
 	PVRSRV_ERROR eError;
 	PMR_IMPL_ZOMBIEPAGES pvZombiePages = NULL;
@@ -3509,37 +3742,20 @@ PVRSRV_ERROR PMR_ChangeSparseMemUnlocked(PMR *psPMR,
 
 	if (NULL == psPMR->psFuncTab->pfnChangeSparseMem)
 	{
-		PVR_DPF((PVR_DBG_ERROR,
-				"%s: This type of sparse PMR cannot be changed.",
-				__func__));
+		PVR_DPF((PVR_DBG_ERROR, "%s: This type of sparse PMR cannot be changed.", __func__));
 		return PVRSRV_ERROR_NOT_IMPLEMENTED;
 	}
 
-	if (uiSparseFlags & SPARSE_RESIZE_FREE)
-	{
-		/* Speculatively preallocate in order to simplify error handling later */
-		psPMRZombiePages = OSAllocZMem(sizeof(PMR_ZOMBIE_PAGES));
-		PVR_GOTO_IF_NOMEM(psPMRZombiePages, eError, returnErr);
-	}
+	/* Speculatively preallocate in order to simplify error handling later */
+	psPMRZombiePages = OSAllocZMem(sizeof(PMR_ZOMBIE_PAGES));
+	PVR_GOTO_IF_NOMEM(psPMRZombiePages, eError, returnErr);
 
-#if !defined(PVRSRV_ENABLE_DEPRECATED_SPARSE_BOTH)
-	if ((uiSparseFlags & SPARSE_RESIZE_ALLOC) && (uiSparseFlags & SPARSE_RESIZE_FREE))
-	{
-		PVR_DPF((PVR_DBG_ERROR, "%s: Combining alloc & free is not supported.", __func__));
-		eError = PVRSRV_ERROR_INVALID_PARAMS;
-	}
-	else
-#endif
-	{
-		eError = psPMR->psFuncTab->pfnChangeSparseMem(psPMR->pvFlavourData,
-		                                              psPMR,
-		                                              ui32AllocPageCount,
-		                                              pai32AllocIndices,
-		                                              ui32FreePageCount,
-		                                              pai32FreeIndices,
-		                                              &pvZombiePages,
-		                                              uiSparseFlags);
-	}
+	eError = psPMR->psFuncTab->pfnChangeSparseMem(psPMR->pvFlavourData,
+	                                              psPMR,
+	                                              ui32FreePageCount,
+	                                              pai32FreeIndices,
+	                                              &pvZombiePages,
+	                                              SPARSE_CHANGEOP_SHRINK);
 
 	if (eError != PVRSRV_OK)
 	{
@@ -3554,10 +3770,6 @@ PVRSRV_ERROR PMR_ChangeSparseMemUnlocked(PMR *psPMR,
 #endif
 		PVR_LOG_GOTO_ERROR(eError, "pfnChangeSparseMem", freePmrZombiePages);
 	}
-
-	/* This PVR_ASSERT is only relevant when uiSparseFlags does not have the
-	 * SPARSE_RESIZE_FREE bit set. */
-	PVR_ASSERT((uiSparseFlags & SPARSE_RESIZE_FREE) ? IMG_TRUE : pvZombiePages == NULL);
 
 	if (psPMR->psMappingTable->ui32NumPhysChunks == 0)
 	{
@@ -3592,24 +3804,20 @@ PVRSRV_ERROR PMR_ChangeSparseMemUnlocked(PMR *psPMR,
 
 		PDumpPMRChangeSparsePMR(psPMR,
 		                        IMG_PAGE2BYTES32(psPMR->uiLog2ContiguityGuarantee),
-		                        ui32AllocPageCount,
-		                        pai32AllocIndices,
+		                        0,
+		                        NULL,
 		                        ui32FreePageCount,
 		                        pai32FreeIndices,
 		                        bInitialise,
 		                        ui8InitValue,
 		                        &psPMR->hPDumpAllocHandle);
 	}
-
 #endif
 
 	return PVRSRV_OK;
 
 freePmrZombiePages:
-	if (uiSparseFlags & SPARSE_RESIZE_FREE)
-	{
-		OSFreeMem(psPMRZombiePages);
-	}
+	OSFreeMem(psPMRZombiePages);
 returnErr:
 	return eError;
 }
@@ -3687,7 +3895,7 @@ PMR_PDumpSymbolicAddr(PMR *psPMR,
 )
 {
 	IMG_DEVMEM_OFFSET_T uiPhysicalOffset;
-	IMG_UINT32 ui32Remain;
+	IMG_DEVMEM_SIZE_T uiRemain;
 	IMG_BOOL bValid;
 	PVRSRV_ERROR eError;
 
@@ -3706,7 +3914,7 @@ PMR_PDumpSymbolicAddr(PMR *psPMR,
 	                                           1,
 	                                           uiLogicalOffset,
 	                                           &uiPhysicalOffset,
-	                                           &ui32Remain,
+	                                           &uiRemain,
 	                                           &bValid);
 	PVR_LOG_RETURN_IF_ERROR(eError, "_PMRLogicalOffsetToPhysicalOffset");
 
@@ -4617,19 +4825,19 @@ PDumpPMRMallocPMR(PMR *psPMR,
 
 	if (PMR_IsSparse(psPMR))
 	{
-		uiNumPhysBlocks = (ui32ChunkSize * ui32NumPhysChunks) >> uiLog2Contiguity;
+		uiNumPhysBlocks = TRUNCATE_64BITS_TO_32BITS(((IMG_UINT64) ui32ChunkSize * ui32NumPhysChunks) >> uiLog2Contiguity);
 		/* Make sure we did not cut off anything */
-		PVR_ASSERT(uiNumPhysBlocks << uiLog2Contiguity == (ui32ChunkSize * ui32NumPhysChunks));
+		PVR_ASSERT(IMG_PAGES2BYTES64(uiNumPhysBlocks, uiLog2Contiguity) == (IMG_UINT64) ui32ChunkSize * ui32NumPhysChunks);
 	}
 	else
 	{
 		uiNumPhysBlocks = uiSize >> uiLog2Contiguity;
 		/* Make sure we did not cut off anything */
-		PVR_ASSERT(uiNumPhysBlocks << uiLog2Contiguity == uiSize);
+		PVR_ASSERT(IMG_PAGES2BYTES64(uiNumPhysBlocks, uiLog2Contiguity) == uiSize);
 	}
 
 	uiNumVirtBlocks = uiSize >> uiLog2Contiguity;
-	PVR_ASSERT(uiNumVirtBlocks << uiLog2Contiguity == uiSize);
+	PVR_ASSERT(IMG_PAGES2BYTES64(uiNumVirtBlocks, uiLog2Contiguity) == uiSize);
 
 	psPMR->uiNumPDumpBlocks = uiNumVirtBlocks;
 
@@ -5219,8 +5427,8 @@ PMRInitDevice(PPVRSRV_DEVICE_NODE psDeviceNode)
 #else
 	PVRSRV_ERROR eError;
 
-	eError = OSLockCreate(&psDeviceNode->hPMRZombieListLock);
-	PVR_LOG_RETURN_IF_ERROR(eError, "OSLockCreate");
+	eError = OSSpinLockCreate(&psDeviceNode->hPMRZombieListLock);
+	PVR_LOG_RETURN_IF_ERROR(eError, "OSSpinLockCreate");
 
 	dllist_init(&psDeviceNode->sPMRZombieList);
 	psDeviceNode->uiPMRZombieCount = 0;
@@ -5235,64 +5443,28 @@ PMRFreeZombies(PPVRSRV_DEVICE_NODE psDeviceNode)
 {
 #if defined(PVRSRV_USE_LOCKLESS_PMR_ZOMBIE_LIST)
 	struct llist_node *psNodeList;
-#else
-	DECLARE_DLLIST(sZombieList);
-	DLLIST_NODE *psThis, *psNext;
-#endif
-	IMG_INT32 uiZombieCount;
-
-#if defined(PVRSRV_USE_LOCKLESS_PMR_ZOMBIE_LIST)
-	psNodeList = llist_del_all(&psDeviceNode->sPMRZombieList);
-	uiZombieCount = OSAtomicExchange(&psDeviceNode->uiPMRZombieCount, 0);
-#else
-	_ZombieListLock(psDeviceNode);
-	/* Move the zombie list to a local copy. The original list will become
-	 * an empty list. This will allow us to process the list without holding
-	 * the list lock. */
-	dllist_replace_head(&psDeviceNode->sPMRZombieList, &sZombieList);
-	uiZombieCount = psDeviceNode->uiPMRZombieCount;
-	psDeviceNode->uiPMRZombieCount = 0;
-	_ZombieListUnlock(psDeviceNode);
-#endif
-
-#if defined(PVRSRV_USE_LOCKLESS_PMR_ZOMBIE_LIST)
 	PMR_HEADER *psPMRHeader, *psTmp;
+
+	psNodeList = llist_del_all(&psDeviceNode->sPMRZombieList);
+	(void) OSAtomicExchange(&psDeviceNode->uiPMRZombieCount, 0);
 
 	psNodeList = llist_reverse_order(psNodeList);
 	llist_for_each_entry_safe(psPMRHeader, psTmp, psNodeList, sLLZombieNode)
 	{
 		switch(psPMRHeader->eZombieType)
 		{
-#else
-	dllist_foreach_node(&sZombieList, psThis, psNext)
-	{
-		dllist_remove_node(psThis);
-		switch (PMR_GetZombieTypeFromNode(psThis))
-		{
-#endif
 			case PMR_ZOMBIE_TYPE_PAGES:
 			{
 				PVRSRV_ERROR eError;
-#if defined(PVRSRV_USE_LOCKLESS_PMR_ZOMBIE_LIST)
 				PMR_ZOMBIE_PAGES* psZombiePages = IMG_CONTAINER_OF(psPMRHeader, PMR_ZOMBIE_PAGES, sHeader);
-#else
-				PMR_ZOMBIE_PAGES* psZombiePages = PMR_GetZombiePagesFromNode(psThis);
-#endif
 
 				eError = psZombiePages->pfnFactoryFreeZombies(psZombiePages->pvFactoryPages);
 				if (eError != PVRSRV_OK)
 				{
 					/* In case of failure to free zombie pages, remove it from
-					 * the sZombieList and add back to the original list. */
-#if defined(PVRSRV_USE_LOCKLESS_PMR_ZOMBIE_LIST)
+					 * the zombie list so it can be retried later. */
 					llist_add(&psPMRHeader->sLLZombieNode, &psDeviceNode->sPMRZombieList);
 					OSAtomicIncrement(&psDeviceNode->uiPMRZombieCount);
-#else
-					_ZombieListLock(psDeviceNode);
-					dllist_add_to_tail(&psDeviceNode->sPMRZombieList, psThis);
-					psDeviceNode->uiPMRZombieCount++;
-					_ZombieListUnlock(psDeviceNode);
-#endif
 
 					PVR_DPF((PVR_DBG_ERROR, "Cannot free zombie pages!"));
 					continue;
@@ -5304,22 +5476,14 @@ PMRFreeZombies(PPVRSRV_DEVICE_NODE psDeviceNode)
 
 			case PMR_ZOMBIE_TYPE_DEVICE_IMPORT:
 			{
-#if defined(PVRSRV_USE_LOCKLESS_PMR_ZOMBIE_LIST)
 				PMR_DEVICE_IMPORT *psImport = IMG_CONTAINER_OF(psPMRHeader, PMR_DEVICE_IMPORT, sHeader);
-#else
-				PMR_DEVICE_IMPORT *psImport = PMR_GetDeviceImportFromNode(psThis);
-#endif
 				_DeviceImportFreeImportZombie(psImport);
 				break;
 			}
 
 			case PMR_ZOMBIE_TYPE_PMR:
 			{
-#if defined(PVRSRV_USE_LOCKLESS_PMR_ZOMBIE_LIST)
 				PMR *psPMR = IMG_CONTAINER_OF(psPMRHeader, PMR, sHeader);
-#else
-				PMR *psPMR = PMR_GetPMRFromNode(psThis);
-#endif
 				const PMR_IMPL_FUNCTAB *psFuncTable = psPMR->psFuncTab;
 
 				/* The PMR cannot be freed as other devices are
@@ -5337,15 +5501,88 @@ PMRFreeZombies(PPVRSRV_DEVICE_NODE psDeviceNode)
 					psNodeImport = dllist_get_next_node(&psPMR->sXDeviceImports);
 					PVR_ASSERT(psNodeImport);
 					psImport = IMG_CONTAINER_OF(psNodeImport, PMR_DEVICE_IMPORT, sNext);
-#if defined(PVRSRV_USE_LOCKLESS_PMR_ZOMBIE_LIST)
 					llist_add(&psPMRHeader->sLLZombieNode, &psImport->psDevNode->sPMRZombieList);
 					OSAtomicIncrement(&psImport->psDevNode->uiPMRZombieCount);
+					PMRUnlockPMR(psPMR);
+					break;
+				}
+				PMRUnlockPMR(psPMR);
+
+				_FactoryLock(psFuncTable);
+				_PMRDestroy(psPMR);
+				_FactoryUnlock(psFuncTable);
+				break;
+			}
+		}
+	}
 #else
-					_ZombieListLock(psImport->psDevNode);
-					dllist_add_to_tail(&psImport->psDevNode->sPMRZombieList, psThis);
-					psImport->psDevNode->uiPMRZombieCount++;
-					_ZombieListUnlock(psImport->psDevNode);
-#endif
+	DECLARE_DLLIST(sZombieList);
+	DLLIST_NODE *psThis, *psNext;
+	IMG_INT32 uiZombieCount;
+	OS_SPINLOCK_FLAGS uiLockFlags;
+
+	_ZombieListLock(psDeviceNode, uiLockFlags);
+	/* Move the zombie list to a local copy. The original list will become
+	 * an empty list. This will allow us to process the list without holding
+	 * the list lock. */
+	dllist_replace_head(&psDeviceNode->sPMRZombieList, &sZombieList);
+	uiZombieCount = psDeviceNode->uiPMRZombieCount;
+	psDeviceNode->uiPMRZombieCount = 0;
+	_ZombieListUnlock(psDeviceNode, uiLockFlags);
+
+	dllist_foreach_node(&sZombieList, psThis, psNext)
+	{
+		dllist_remove_node(psThis);
+		switch (PMR_GetZombieTypeFromNode(psThis))
+		{
+			case PMR_ZOMBIE_TYPE_PAGES:
+			{
+				PVRSRV_ERROR eError;
+				PMR_ZOMBIE_PAGES* psZombiePages = PMR_GetZombiePagesFromNode(psThis);
+
+				eError = psZombiePages->pfnFactoryFreeZombies(psZombiePages->pvFactoryPages);
+				if (eError != PVRSRV_OK)
+				{
+					/* In case of failure to free zombie pages, remove it from
+					 * the sZombieList and add back to the original list. */
+					_AddToZombieList(psDeviceNode, psThis);
+
+					PVR_DPF((PVR_DBG_ERROR, "Cannot free zombie pages!"));
+					continue;
+				}
+
+				OSFreeMem(psZombiePages);
+				break;
+			}
+
+			case PMR_ZOMBIE_TYPE_DEVICE_IMPORT:
+			{
+				PMR_DEVICE_IMPORT *psImport = PMR_GetDeviceImportFromNode(psThis);
+				_DeviceImportFreeImportZombie(psImport);
+				break;
+			}
+
+			case PMR_ZOMBIE_TYPE_PMR:
+			{
+				PMR *psPMR = PMR_GetPMRFromNode(psThis);
+				const PMR_IMPL_FUNCTAB *psFuncTable = psPMR->psFuncTab;
+
+				/* The PMR cannot be freed as other devices are
+				 * still waiting for the cache flush. */
+				PMRLockPMR(psPMR);
+				if (_DeviceImportBitmapGet(psPMR) != 0)
+				{
+					PDLLIST_NODE psNodeImport;
+					PMR_DEVICE_IMPORT *psImport;
+					/* Transfer the ownership to a different
+					 * device queue that has not been processed yet.
+					 * There will be a PMR_DEVICE_IMPORT on the same
+					 * queue, however, this doesn't have any knock on affects as
+					 * it will be freed before the PMR is reached again. */
+					psNodeImport = dllist_get_next_node(&psPMR->sXDeviceImports);
+					PVR_ASSERT(psNodeImport);
+					psImport = IMG_CONTAINER_OF(psNodeImport, PMR_DEVICE_IMPORT, sNext);
+					_AddToZombieList(psImport->psDevNode, psThis);
 					PMRUnlockPMR(psPMR);
 					break;
 				}
@@ -5361,6 +5598,7 @@ PMRFreeZombies(PPVRSRV_DEVICE_NODE psDeviceNode)
 	}
 
 	PVR_ASSERT(uiZombieCount == 0);
+#endif
 }
 
 void
@@ -5368,10 +5606,9 @@ PMRDumpZombies(PPVRSRV_DEVICE_NODE psDeviceNode)
 {
 #if !defined(PVRSRV_USE_LOCKLESS_PMR_ZOMBIE_LIST)
 	DLLIST_NODE *psThis, *psNext;
-#endif
+	OS_SPINLOCK_FLAGS uiLockFlags;
 
-#if !defined(PVRSRV_USE_LOCKLESS_PMR_ZOMBIE_LIST)
-	_ZombieListLock(psDeviceNode);
+	_ZombieListLock(psDeviceNode, uiLockFlags);
 
 	PVR_DPF((PVR_DBG_ERROR, "Items in zombie list: %u",
 	        psDeviceNode->uiPMRZombieCount));
@@ -5447,7 +5684,7 @@ PMRDumpZombies(PPVRSRV_DEVICE_NODE psDeviceNode)
 #if defined(PVRSRV_USE_LOCKLESS_PMR_ZOMBIE_LIST)
 	OSAtomicWrite(&psDeviceNode->uiPMRZombieCount, uiZombieCount);
 #else
-	_ZombieListUnlock(psDeviceNode);
+	_ZombieListUnlock(psDeviceNode, uiLockFlags);
 #endif
 }
 
@@ -5457,7 +5694,7 @@ PMRDeInitDevice(PPVRSRV_DEVICE_NODE psDeviceNode)
 	PMRFreeZombies(psDeviceNode);
 
 #if !defined(PVRSRV_USE_LOCKLESS_PMR_ZOMBIE_LIST)
-	OSLockDestroy(psDeviceNode->hPMRZombieListLock);
+	OSSpinLockDestroy(psDeviceNode->hPMRZombieListLock);
 #endif
 }
 

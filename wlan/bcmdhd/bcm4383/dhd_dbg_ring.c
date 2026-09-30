@@ -271,7 +271,7 @@ dhd_dbg_ring_push(dhd_dbg_ring_t *ring, dhd_dbg_ring_entry_t *hdr, void *data)
 
 	if (w_len > ring->ring_size) {
 		DHD_DBG_RING_UNLOCK(ring->lock, flags);
-		DHD_ERROR(("%s: RING%d[%s] w_len=%u, ring_size=%u,"
+		DHD_DBGIF(("%s: RING%d[%s] w_len=%u, ring_size=%u,"
 			" write size exceeds ring size !\n",
 			__FUNCTION__, ring->id, ring->name, w_len, ring->ring_size));
 		return BCME_ERROR;
@@ -347,11 +347,11 @@ dhd_dbg_ring_push(dhd_dbg_ring_t *ring, dhd_dbg_ring_entry_t *hdr, void *data)
 
 	/* check before writing to the ring */
 	if (ring->wp + w_len >= ring->ring_size) {
+		DHD_DBG_RING_UNLOCK(ring->lock, flags);
 		DHD_DBGIF(("%s: RING%d[%s] wp pointed out of ring boundary, "
 			"wp=%d, ring_size=%d, w_len=%u\n", __FUNCTION__, ring->id,
 			ring->name, ring->wp, ring->ring_size, w_len));
 		ASSERT(0);
-		DHD_DBG_RING_UNLOCK(ring->lock, flags);
 		return BCME_BUFTOOLONG;
 	}
 
@@ -359,7 +359,8 @@ dhd_dbg_ring_push(dhd_dbg_ring_t *ring, dhd_dbg_ring_entry_t *hdr, void *data)
 	/* header */
 	ret = memcpy_s(w_entry, avail_size, hdr, DBG_RING_ENTRY_SIZE);
 	if (ret) {
-		DHD_ERROR((" memcpy_s() error : %d, destsz: %d, n: %d\n",
+		DHD_DBG_RING_UNLOCK(ring->lock, flags);
+		DHD_DBGIF((" memcpy_s() error : %d, destsz: %d, n: %d\n",
 			ret, avail_size, (int)DBG_RING_ENTRY_SIZE));
 		return BCME_ERROR;
 	}
@@ -369,7 +370,8 @@ dhd_dbg_ring_push(dhd_dbg_ring_t *ring, dhd_dbg_ring_entry_t *hdr, void *data)
 	ret = memcpy_s((char *)w_entry + DBG_RING_ENTRY_SIZE,
 		avail_size, data, w_entry->len);
 	if (ret) {
-		DHD_ERROR((" memcpy_s() error : %d, destsz: %d, n: %d\n",
+		DHD_DBG_RING_UNLOCK(ring->lock, flags);
+		DHD_DBGIF((" memcpy_s() error : %d, destsz: %d, n: %d\n",
 			ret, avail_size, w_entry->len));
 		return BCME_ERROR;
 	}

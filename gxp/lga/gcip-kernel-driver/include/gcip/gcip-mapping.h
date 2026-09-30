@@ -11,6 +11,7 @@
 #include <linux/device.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-direction.h>
+#include <linux/iosys-map.h>
 #include <linux/mutex.h>
 #include <linux/scatterlist.h>
 #include <linux/seq_file.h>
@@ -40,17 +41,18 @@ struct gcip_mapping_ops {
 };
 
 /**
- * struct gcip_mapping - Contains the information of sgt mapping to the domain.
- * @type: Type of the mapping.
- * @domain: IOMMU domain where the @sgt is mapped.
+ * struct gcip_mapping - Contains the information of buffer/dmabuf mapping to a domain.
+ * @type: Type of the mapping: GCIP_MAPPING_TYPE_BUFFER or GCIP_MAPPING_TYPE_DMABUF.
+ * @domain: IOMMU domain where the buffer/dmabuf is mapped.
  * @device_address: Assigned device address.
- * @alloced_iova: Allocated IOVA.
+ * @alloced_iova: IOVA allocated by GCIP for this mapping, or zero if the IOVA was supplied by the
+ *                caller.
  * @size: Size of mapped buffer.
- * @sgt: This pointer will be set to a new allocated Scatter-gather table which contains the mapping
- *       information to the given domain received from the custom IOVA allocator.
- *       If the given domain is the default domain, the pointer will be set to the sgt received from
- *       default allocator.
- *       If NULL then the mapping has no pages resident due to being trimmed.
+ * @sgt: Set to a scatter-gather table that contains the mapping information for @domain.
+ *       For dmabufs, if the given domain is the default domain, the pointer will be set to the sgt
+ *       created by the dmabuf attachment map.
+ *       If NULL then the mapping has no pages resident due to being trimmed, or is a
+ *       DMA_ATTR_NO_KERNEL_MAPPING dmabuf of memory not managed by the kernel.
  * @dir: The dma data direction may be adjusted due to the system or hardware limit.
  *       This value is the real one that was used for mapping and should be the same as the one
  *       encoded in gcip_map_flags.
@@ -58,9 +60,6 @@ struct gcip_mapping_ops {
  * @gcip_map_flags: The flags used to create the mapping, which can be encoded with
  *                  gcip_iommu_encode_gcip_map_flags() or `GCIP_MAP_FLAGS_DMA_*_TO_FLAGS` macros.
  * @map_debug_flags: debug flags for reporting and diagnosis purposes.
- * @user_specified_daddr: If true, its IOVA address was specified by the user from the `*_to_iova`
- *                        mapping functions and it won't free that when it's going to be unmapped.
- *                        It's user's responsibility to manage the IOVA region.
  * @ops: User defined operators.
  * @data: User defined data.
  */
@@ -74,7 +73,6 @@ struct gcip_mapping {
 	enum dma_data_direction dir;
 	u64 gcip_map_flags;
 	enum gcip_map_debug_flags map_debug_flags;
-	bool user_specified_daddr;
 	const struct gcip_mapping_ops *ops;
 	void *data;
 };
@@ -227,6 +225,26 @@ struct gcip_mapping *gcip_mapping_dmabuf_map_to_iova(struct gcip_iommu_domain *d
  */
 struct gcip_mapping *gcip_mapping_dmabuf_map(struct gcip_iommu_domain *domain,
 					     struct dma_buf *dmabuf, u64 gcip_map_flags);
+
+/**
+ * gcip_mapping_vmap() - Sets up a virtual mapping for a mapping backend.
+ * @mapping: The mapping to map virtually.
+ * @map: Pointer to an iosys_map structure to populate. The function will safely
+ *       clear and manage the state of this object, including on error paths.
+ *
+ * Supports both DMA buffer mappings and standard user buffers.
+ *
+ * Return: 0 on success, or a negative error code.
+ */
+int gcip_mapping_vmap(struct gcip_mapping *mapping, struct iosys_map *map);
+
+/**
+ * gcip_mapping_vunmap() - Tears down a virtual mapping for a mapping backend.
+ * @mapping: The mapping to unmap virtually.
+ * @map: Pointer to the populated iosys_map structure. The function will safely
+ *       clear the state of this object after the unmap completes.
+ */
+void gcip_mapping_vunmap(struct gcip_mapping *mapping, struct iosys_map *map);
 
 /**
  * gcip_mapping_unmap() - Unmaps the mapping depends on its type.

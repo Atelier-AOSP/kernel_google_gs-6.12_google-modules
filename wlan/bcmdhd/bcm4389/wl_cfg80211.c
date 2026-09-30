@@ -1,7 +1,7 @@
 /*
  * Linux cfg80211 driver
  *
- * Copyright (C) 2025, Broadcom.
+ * Copyright (C) 2026, Broadcom.
  *
  *      Unless you and Broadcom execute a separate written software license
  * agreement governing use of this software, this software is licensed to you
@@ -7277,6 +7277,8 @@ wl_add_keyext(struct wiphy *wiphy, struct net_device *dev,
 			err = -EINVAL;
 			goto exit;
 		}
+		/* mark primary key flag to ensure key_idx is updated after plumbing key */
+		key.flags |= WL_PRIMARY_KEY;
 		swap_key_from_BE(&key);
 #if defined(BCMDONGLEHOST)
 		/* need to guarantee EAPOL 4/4 send out before set key */
@@ -7589,6 +7591,10 @@ wl_cfg80211_add_key(struct wiphy *wiphy, struct net_device *dev,
 		key.iv_initialized = true;
 	}
 
+	/* mark primary key flag to ensure key_idx is updated after plumbing key */
+	if (!IS_CIPHER_WEP(params->cipher)) {
+		key.flags |= WL_PRIMARY_KEY;
+	}
 	err = wldev_iovar_setbuf_bsscfg(dev, "wsec_key", &key, sizeof(key), iov_buf,
 		WLC_IOCTL_SMLEN, bssidx, NULL);
 	if (unlikely(err)) {
@@ -21182,6 +21188,7 @@ wl_cfg80211_set_mgmt_vndr_ies(struct bcm_cfg80211 *cfg, bcm_struct_cfgdev *cfgde
 	wl_bss_vndr_ies_t *ies = NULL;
 	struct net_info *netinfo;
 	struct wireless_dev *wdev;
+	u32 required_len = 0;
 
 	if (!cfgdev) {
 		WL_ERR(("cfgdev is NULL\n"));
@@ -21252,6 +21259,43 @@ wl_cfg80211_set_mgmt_vndr_ies(struct bcm_cfg80211 *cfg, bcm_struct_cfgdev *cfgde
 		WL_ERR(("extra IE size too big\n"));
 		ret = -ENOMEM;
 	} else {
+		u32 total_required_len = 0;
+		int j;
+		/* Calculate for deletes */
+		if (mgmt_ie_buf != NULL && *mgmt_ie_len > 0) {
+			ret = wl_cfg80211_parse_vndr_ies(mgmt_ie_buf,
+				*mgmt_ie_len, &old_vndr_ies);
+			if (ret < 0) {
+				WL_ERR(("parse vndr ie failed in pre-check\n"));
+				goto exit;
+			}
+			for (j = 0; j < old_vndr_ies.count; j++) {
+				total_required_len +=
+					wl_cfgp2p_vndr_ie_write_len(
+						old_vndr_ies.ie_info[j].ie_len - VNDR_IE_FIXED_LEN);
+			}
+		}
+		/* Calculate for adds */
+		if (vndr_ie && vndr_ie_len) {
+			ret = wl_cfg80211_parse_vndr_ies((const u8 *)vndr_ie, vndr_ie_len,
+				&new_vndr_ies);
+			if (ret < 0) {
+				WL_ERR(("parse vndr ie failed in pre-check\n"));
+				goto exit;
+			}
+			for (j = 0; j < new_vndr_ies.count; j++) {
+				total_required_len +=
+					wl_cfgp2p_vndr_ie_write_len(
+						new_vndr_ies.ie_info[j].ie_len - VNDR_IE_FIXED_LEN);
+			}
+		}
+		if (total_required_len > WL_VNDR_IE_MAXLEN) {
+			WL_ERR(("Total vendor IE size (%u) exceeds buffer (%u)\n",
+				total_required_len, WL_VNDR_IE_MAXLEN));
+			ret = -EINVAL;
+			goto exit;
+		}
+
 		/* parse and save new vndr_ie in curr_ie_buff before comparing it */
 		if (vndr_ie && vndr_ie_len && curr_ie_buf) {
 			ptr = curr_ie_buf;
@@ -21310,6 +21354,21 @@ wl_cfg80211_set_mgmt_vndr_ies(struct bcm_cfg80211 *cfg, bcm_struct_cfgdev *cfgde
 						vndrie_info->vndrie.data[0]));
 				}
 
+				/* Bounds check before writing to g_mgmt_ie_buf for delete */
+				required_len =
+					wl_cfgp2p_vndr_ie_write_len(
+						vndrie_info->ie_len - VNDR_IE_FIXED_LEN);
+				if ((curr_ie_buf - (u8 *)g_mgmt_ie_buf) + required_len >
+					WL_VNDR_IE_MAXLEN) {
+					WL_ERR(("OOB write risk: delete command exceeds"
+						" g_mgmt_ie_buf size |"
+						" required_len=%d, remaining=%d\n",
+						(int)required_len,
+						(int)(WL_VNDR_IE_MAXLEN -
+						(curr_ie_buf - (u8 *)g_mgmt_ie_buf))));
+					ret = -EINVAL;
+					goto exit;
+				}
 				del_add_ie_buf_len = wl_cfgp2p_vndr_ie(cfg, curr_ie_buf,
 					pktflag, vndrie_info->vndrie.oui,
 					vndrie_info->vndrie.id,
@@ -21343,12 +21402,25 @@ wl_cfg80211_set_mgmt_vndr_ies(struct bcm_cfg80211 *cfg, bcm_struct_cfgdev *cfgde
 						vndrie_info->vndrie.data[0]));
 				}
 
+				/* Call wl_cfgp2p_vndr_ie to get actual write length */
 				del_add_ie_buf_len = wl_cfgp2p_vndr_ie(cfg, curr_ie_buf,
-					pktflag, vndrie_info->vndrie.oui,
-					vndrie_info->vndrie.id,
-					vndrie_info->ie_ptr + VNDR_IE_FIXED_LEN,
-					vndrie_info->ie_len - VNDR_IE_FIXED_LEN,
-					"add");
+						pktflag, vndrie_info->vndrie.oui,
+						vndrie_info->vndrie.id,
+						vndrie_info->ie_ptr + VNDR_IE_FIXED_LEN,
+						vndrie_info->ie_len - VNDR_IE_FIXED_LEN,
+						"add");
+				/* Bounds check before writing to g_mgmt_ie_buf for add */
+				if ((curr_ie_buf - (u8 *)g_mgmt_ie_buf) + del_add_ie_buf_len >
+					WL_VNDR_IE_MAXLEN) {
+					WL_ERR(("OOB write risk: add command exceeds"
+							" g_mgmt_ie_buf size | "
+							"write_len=%d, remaining=%d\n",
+							(int)del_add_ie_buf_len,
+							(int)(WL_VNDR_IE_MAXLEN -
+							(curr_ie_buf - (u8 *)g_mgmt_ie_buf))));
+						ret = -EINVAL;
+						goto exit;
+				}
 
 				/* verify remained buf size before copy data */
 				if (remained_buf_len >= vndrie_info->ie_len) {
@@ -24561,17 +24633,25 @@ wl_cfg80211_debug_data_dump(struct net_device *dev, u8 *buf, u32 buf_len)
 }
 
 void
-wl_cfg80211_wdev_lock(struct wireless_dev *wdev)
+wl_cfg80211_lock(struct wireless_dev *wdev)
 {
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0))
+	wiphy_lock(wdev->wiphy);
+#else
 	mutex_lock(&wdev->mtx);
 	__acquire(wdev->mtx);
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0) */
 }
 
 void
-wl_cfg80211_wdev_unlock(struct wireless_dev *wdev)
+wl_cfg80211_unlock(struct wireless_dev *wdev)
 {
-	__release(wdev->mtx);
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0))
+	wiphy_unlock(wdev->wiphy);
+#else
+	 __release(wdev->mtx);
 	mutex_unlock(&wdev->mtx);
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0) */
 }
 
 #ifdef WL_CLIENT_SAE
@@ -24602,7 +24682,6 @@ wl_notify_start_auth(struct bcm_cfg80211 *cfg,
 	u32 datalen = be32_to_cpu(e->datalen);
 	wl_auth_start_evt_t *evt_data = (wl_auth_start_evt_t *)data;
 	wl_assoc_mgr_cmd_t cmd;
-	struct wireless_dev *wdev = ndev->ieee80211_ptr;
 	int err = BCME_OK;
 
 	WL_DBG(("Enter \n"));
@@ -24631,9 +24710,7 @@ wl_notify_start_auth(struct bcm_cfg80211 *cfg,
 	WL_INFORM_MEM(("call cfg80211_external_auth_request, BSSID:"MACDBG"\n",
 		MAC2STRDBG(&evt_data->bssid)));
 
-	wl_cfg80211_wdev_lock(wdev);
 	err = cfg80211_external_auth_request(ndev, &ext_auth_param, GFP_KERNEL);
-	wl_cfg80211_wdev_unlock(wdev);
 	if (err) {
 		WL_ERR(("Send external auth request failed, ret %d\n", err));
 		err = BCME_ERROR;

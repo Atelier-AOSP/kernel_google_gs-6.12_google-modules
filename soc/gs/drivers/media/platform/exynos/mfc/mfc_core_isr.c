@@ -413,6 +413,16 @@ static struct mfc_buf *__mfc_handle_frame_output_del(struct mfc_core *core,
 			mutex_unlock(&ctx->drc_wait_mutex);
 		}
 
+		if (mfc_core_get_crop_info_change()) {
+			mfc_ctx_info("[FRAME][DRC] crop info changed\n");
+			mutex_lock(&ctx->drc_wait_mutex);
+			ctx->wait_state = WAIT_G_FMT;
+			mfc_core_dec_get_crop_info(core, ctx);
+			mfc_set_mb_flag(dst_mb, MFC_FLAG_DISP_RES_CHANGE);
+			dec->disp_drc.disp_crop_change = 1;
+			mutex_unlock(&ctx->drc_wait_mutex);
+		}
+
 		if (dec->black_bar_updated) {
 			mfc_set_mb_flag(dst_mb, MFC_FLAG_BLACKBAR_DETECT);
 			mfc_debug(3, "[BLACKBAR] black bar detected\n");
@@ -1547,6 +1557,17 @@ static int __mfc_handle_seq_dec(struct mfc_core *core, struct mfc_ctx *ctx)
 	if (ctx->src_fmt->fourcc != V4L2_PIX_FMT_FIMV1) {
 		ctx->img_width = mfc_core_get_img_width();
 		ctx->img_height = mfc_core_get_img_height();
+		if (mfc_check_dec_resolution(ctx, ctx->img_width, ctx->img_height)) {
+			mfc_ctx_err("[STREAM] unsupported resolution from F/W, %dx%d\n",
+					ctx->img_width, ctx->img_height);
+			mfc_change_state(core_ctx, MFCINST_HEAD_PARSED);
+			/*
+			 * ctx->img_width and ctx->img_height are not initialized here.
+			 * Invalid values must be updated so that mfc_dec_g_fmt_vid_cap_mplane
+			 * can return an error to the user.
+			 */
+			return -EINVAL;
+		}
 		ctx->crop_width = ctx->img_width;
 		ctx->crop_height = ctx->img_height;
 		mfc_ctx_info("[STREAM] resolution w: %d, h: %d\n",

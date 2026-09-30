@@ -14,7 +14,7 @@
 #ifndef __EUSB_REPEATER_H__
 #define __EUSB_REPEATER_H__
 
-#include <asm/unaligned.h>
+#include <linux/unaligned.h>
 #include <linux/completion.h>
 #include <linux/ctype.h>
 #include <linux/delay.h>
@@ -36,6 +36,8 @@
 #include <linux/slab.h>
 #include <linux/timekeeping.h>
 #include <linux/uaccess.h>
+#include <linux/usb.h>
+#include <linux/usb/role.h>
 #include <linux/vmalloc.h>
 //#include <linux/wakelock.h>
 #include <linux/workqueue.h>
@@ -47,7 +49,7 @@
 #include <linux/sec_sysfs.h>
 #endif
 
-#include "../../i2c/busses/i2c-exynos5.h"
+#include "i2c-exynos5.h"
 
 #define I2C_WRITE_BUFFER_SIZE		(32 - 1)//10
 #define TUSB_I2C_RETRY_CNT		3
@@ -88,12 +90,14 @@ struct eusb_repeater_tune_param {
 
 struct eusb_repeater_data {
 	struct device			*dev;
-	struct extcon_dev		*edev;
 	struct i2c_client		*client;
 	struct mutex			mutex;
 	struct mutex			i2c_mutex;
 	struct eusb_repeater_plat_data	*pdata;
+	struct usb_role_switch		*role_sw;
 	unsigned int comm_err_count;	/* i2c comm error count */
+
+	enum usb_role curr_role;
 
 	/* Tune Parma list */
 	struct eusb_repeater_tune_param *tune_param;

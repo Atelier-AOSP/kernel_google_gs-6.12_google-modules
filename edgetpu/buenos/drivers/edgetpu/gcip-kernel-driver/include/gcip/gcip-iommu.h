@@ -136,6 +136,7 @@ struct gcip_iommu_domain_space_ops;
 /**
  * struct gcip_iommu_domain_space - IOVA space management a GCIP IOMMU domain.
  * @space_type: Type of the IOVA space pool.
+ * @initialized: Whether the IOVA space allocator has been initialized.
  * @base_daddr: Base address of the IOVA space.
  * @size: Size of the IOVA space.
  * @reserved_base_daddr: Base address of the reserved IOVA space.
@@ -149,6 +150,7 @@ struct gcip_iommu_domain_space_ops;
  */
 struct gcip_iommu_domain_space {
 	enum gcip_iommu_domain_type space_type;
+	bool initialized;
 	dma_addr_t base_daddr;
 	size_t size;
 	dma_addr_t reserved_base_daddr;
@@ -175,6 +177,8 @@ struct gcip_iommu_domain {
 	bool default_domain;
 	struct gcip_iommu_domain_space space;
 	ioasid_t pasid; /* Only valid if attached */
+	/* attach_handle for iopf that maps pasid to our iommu_domain */
+	struct iommu_attach_handle attach_handle;
 };
 
 /*
@@ -277,6 +281,22 @@ struct gcip_iommu_domain *gcip_iommu_domain_create(struct device *dev, struct io
  * @gdomain: The GCIP IOMMU domain to be destroyed.
  */
 void gcip_iommu_domain_destroy(struct gcip_iommu_domain *gdomain);
+
+/**
+ * gcip_iommu_domain_space_allocator_init() - Initializes the IOVA address space allocator of the
+ *                                            domain.
+ * @gdomain: The GCIP IOMMU domain.
+ *
+ * Return: 0 on success, or a negative errno on failure.
+ */
+int gcip_iommu_domain_space_allocator_init(struct gcip_iommu_domain *gdomain);
+
+/**
+ * gcip_iommu_domain_space_allocator_exit() - Tears down the IOVA address space allocator of the
+ *                                            domain.
+ * @gdomain: The GCIP IOMMU domain.
+ */
+void gcip_iommu_domain_space_allocator_exit(struct gcip_iommu_domain *gdomain);
 
 /**
  * gcip_iommu_get_domain_for_dev() - Gets a default GCIP domain.
@@ -395,6 +415,6 @@ int gcip_iommu_get_space_config(struct device *dev, dma_addr_t *space_daddr, siz
  *
  * Return: 0 on success, or a negative errno otherwise.
  */
-int gcip_iommu_get_space_size(struct device *dev, size_t  *space_size_ptr);
+int gcip_iommu_get_space_size(struct device *dev, size_t *space_size_ptr);
 
 #endif /* __GCIP_IOMMU_H__ */

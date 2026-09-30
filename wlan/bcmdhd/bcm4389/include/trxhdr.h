@@ -1,7 +1,7 @@
 /*
  * TRX image file header format.
  *
- * Copyright (C) 2025, Broadcom.
+ * Copyright (C) 2026, Broadcom.
  *
  *      Unless you and Broadcom execute a separate written software license
  * agreement governing use of this software, this software is licensed to you
@@ -59,7 +59,7 @@ struct trx_header {
 #ifndef BCMTRXV2
 	uint32 offsets[TRX_MAX_OFFSET];	/* Offsets of partitions from start of header */
 #else
-	BCM_DECLARE_FLEX_ARRAY(uint32, offsets);	/* Offsets of partitions from start of header */
+	uint32 offsets[BCM_FLEX_ARRAY];	/* Offsets of partitions from start of header */
 #endif
 };
 

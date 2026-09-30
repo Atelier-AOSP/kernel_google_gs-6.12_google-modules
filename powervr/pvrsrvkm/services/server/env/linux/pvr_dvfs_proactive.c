@@ -61,7 +61,6 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  * the optimal governor.
  */
 #include "power.h"
-#include "pvrsrv.h"
 #include "pvrsrv_device.h"
 
 #include "rgxdevice.h"
@@ -103,6 +102,9 @@ int devfreq_update_target(struct devfreq *devfreq, unsigned long freq);
 #define DEVFREQ_GOV_FIRMWARE_MAXFREQ			(102)
 #define DEVFREQ_GOV_UPDATE_UP_THRESHOLD			(103)
 #define DEVFREQ_GOV_UPDATE_DOWN_DIFFERENTIAL	(104)
+#if defined(SUPPORT_PDVFS_OPS)
+#define DEVFREQ_GOV_UPDATE_GOVERNOR				(105)
+#endif
 
 /* Setting min_freq or max_freq to zero resets the current constraint */
 #define DVFS_CONSTRAINTS_RESET_VALUE		(0)
@@ -192,6 +194,9 @@ PVRSRV_ERROR InitPDVFS(PPVRSRV_DEVICE_NODE psDeviceNode)
 #endif
 	psDVFSDeviceCfg->ui32UpThresholdInPct = 90;
 	psDVFSDeviceCfg->ui32DownDifferentialInPct = 5;
+#if defined(SUPPORT_PDVFS_OPS)
+	psDVFSDeviceCfg->ui32Governor = 0;
+#endif
 	return PVRSRV_OK;
 #endif
 }
@@ -279,15 +284,15 @@ static int pvr_governor_event_handler(struct devfreq *devfreq_dev,
 
 	switch (event) {
 	case DEVFREQ_GOV_START:
-		dev_info(&devfreq_dev->dev,"GOV_START event.\n");
+		PVR_DPF((PVR_DBG_CUSTOMER, "GOV_START event.\n"));
 		break;
 
 	case DEVFREQ_GOV_STOP:
-		dev_info(&devfreq_dev->dev,"GOV_STOP event.\n");
+		PVR_DPF((PVR_DBG_CUSTOMER, "GOV_STOP event.\n"));
 		break;
 
 	case DEVFREQ_GOV_UPDATE_INTERVAL:
-		dev_info(&devfreq_dev->dev,"GOV_INTERVAL event.\n");
+		PVR_DPF((PVR_DBG_CUSTOMER, "GOV_INTERVAL event.\n"));
 		if (*(unsigned int *)data > 500)
 		{
 			return -EINVAL;
@@ -297,37 +302,43 @@ static int pvr_governor_event_handler(struct devfreq *devfreq_dev,
 		break;
 
 	case DEVFREQ_GOV_SUSPEND:
-		dev_info(&devfreq_dev->dev,"GOV_SUSPEND event.\n");
+		PVR_DPF((PVR_DBG_CUSTOMER, "GOV_SUSPEND event.\n"));
 		break;
 
 	case DEVFREQ_GOV_RESUME:
-		dev_info(&devfreq_dev->dev,"GOV_RESUME event.\n");
+		PVR_DPF((PVR_DBG_CUSTOMER, "GOV_RESUME event.\n"));
 		break;
 	/*
 	 * Custom events
 	 */
 	case DEVFREQ_GOV_FIRMWARE_CAPACITY:
-		dev_info(&devfreq_dev->dev,"GOV_FIRMWARE_CAPACITY event.\n");
+		PVR_DPF((PVR_DBG_CUSTOMER, "GOV_FIRMWARE_CAPACITY event.\n"));
 		eError = PDVFSSendFirmwareCommand(&devfreq_dev->dev, event, data);
 		break;
 	case DEVFREQ_GOV_FIRMWARE_MINFREQ:
-		dev_info(&devfreq_dev->dev,"GOV_FIRMWARE_MINFREQ event.\n");
+		PVR_DPF((PVR_DBG_CUSTOMER, "GOV_FIRMWARE_MINFREQ event.\n"));
 		eError = PDVFSSendFirmwareCommand(&devfreq_dev->dev, event, data);
 		break;
 	case DEVFREQ_GOV_FIRMWARE_MAXFREQ:
-		dev_info(&devfreq_dev->dev,"GOV_FIRMWARE_MAXFREQ event.\n");
+		PVR_DPF((PVR_DBG_CUSTOMER, "GOV_FIRMWARE_MAXFREQ event.\n"));
 		eError = PDVFSSendFirmwareCommand(&devfreq_dev->dev, event, data);
 		break;
 	case DEVFREQ_GOV_UPDATE_UP_THRESHOLD:
-		dev_info(&devfreq_dev->dev,"GOV_UPDATE_UP_THRESHOLD event.\n");
+		PVR_DPF((PVR_DBG_CUSTOMER, "GOV_UPDATE_UP_THRESHOLD event.\n"));
 		eError = PDVFSSendFirmwareCommand(&devfreq_dev->dev, event, data);
 		break;
 	case DEVFREQ_GOV_UPDATE_DOWN_DIFFERENTIAL:
-		dev_info(&devfreq_dev->dev,"GOV_UPDATE_DOWN_DIFFERENTIAL event.\n");
+		PVR_DPF((PVR_DBG_CUSTOMER, "GOV_UPDATE_DOWN_DIFFERENTIAL event.\n"));
 		eError = PDVFSSendFirmwareCommand(&devfreq_dev->dev, event, data);
 		break;
+#if defined(SUPPORT_PDVFS_OPS)
+	case DEVFREQ_GOV_UPDATE_GOVERNOR:
+		PVR_DPF((PVR_DBG_CUSTOMER, "GOV_UPDATE_GOVERNOR event.\n"));
+		eError = PDVFSSendFirmwareCommand(&devfreq_dev->dev, event, data);
+		break;
+#endif
 	default:
-		printk("Unknown event.\n");
+		dev_err(&devfreq_dev->dev, "Unknown event.\n");
 		break;
 	}
 
@@ -378,7 +389,9 @@ static IMG_INT32 devfreq_target(struct device *dev, unsigned long *requested_fre
 	struct dev_pm_opp *opp;
 
 	/* Target clock freq is calculated in the FW, here we sync the devfreq view of the GPU clock */
-	dev_info(dev, "Frequency notification from firmware-based governor: %lu\n", *requested_freq);
+	PVR_DPF((PVR_DBG_CUSTOMER,
+	         "Frequency notification from firmware-based governor: %lu\n",
+	         *requested_freq));
 
 	opp = devfreq_recommended_opp(dev, requested_freq, flags);
 	if (IS_ERR(opp)) {
@@ -388,7 +401,8 @@ static IMG_INT32 devfreq_target(struct device *dev, unsigned long *requested_fre
 
 	ui32Freq = dev_pm_opp_get_freq(opp);
 	ui32Volt = dev_pm_opp_get_voltage(opp);
-	dev_info(dev, "Requested new voltage %u and freq %u\n", ui32Volt, ui32Freq);
+	PVR_DPF((PVR_DBG_CUSTOMER,
+	         "Requested new voltage %u and freq %u\n", ui32Volt, ui32Freq));
 
 	dev_pm_opp_put(opp);
 
@@ -658,6 +672,64 @@ static ssize_t down_differential_store(struct device *dev, struct device_attribu
 
 static DEVICE_ATTR_RW(down_differential);
 
+#if defined(SUPPORT_PDVFS_OPS)
+/*************************************************************************/ /*!
+@Function       fw_governor_show
+
+@Description    Report the current reactive governor to userspace
+
+@Input          dev               OS device node (child of devfreq node)
+@Input          attr              the device attributes (unused)
+@Input          buf               the buffer to write into
+
+@Return			the number of bytes printed into buf, or error
+*/ /**************************************************************************/
+static ssize_t fw_governor_show(struct device *dev, struct device_attribute *attr,
+	char *buf)
+{
+	PVRSRV_DEVICE_NODE *psDeviceNode =
+		PVRSRVGetDeviceInstanceByKernelDevID(GetDevID(dev->parent));
+	IMG_DVFS_DEVICE_CFG	*psDVFSDeviceCfg = &psDeviceNode->psDevConfig->sDVFS.sDVFSDeviceCfg;
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n",
+		psDVFSDeviceCfg->ui32Governor);
+}
+
+/*************************************************************************/ /*!
+@Function       fw_governor_store
+
+@Description    Update governor and notify the firmware if it's on
+
+@Input          dev               OS device node (child of devfreq node)
+@Input          attr              the device attributes (unused)
+@Input          buf               the buffer to read from
+@Input          count             number of valid bytes in buf
+
+@Return			the number of bytes read from buf, or error
+*/ /**************************************************************************/
+static ssize_t fw_governor_store(struct device *dev, struct device_attribute *attr,
+	const char *buf, size_t count)
+{
+	PVRSRV_DEVICE_NODE	*psDeviceNode = PVRSRVGetDeviceInstanceByKernelDevID(
+		GetDevID(dev->parent));
+	IMG_DVFS_DEVICE_CFG	*psDVFSDeviceCfg = &psDeviceNode->psDevConfig->sDVFS.sDVFSDeviceCfg;
+	struct devfreq *df = psDeviceNode->psDevConfig->sDVFS.sPDVFSDevice.psDevFreq;
+	IMG_UINT32 ui32Governor;
+
+	if (kstrtouint(buf, 0, &ui32Governor))
+		return -EINVAL;
+
+	psDVFSDeviceCfg->ui32Governor = ui32Governor;
+
+	df->governor->event_handler(df, DEVFREQ_GOV_UPDATE_GOVERNOR,
+				    &psDVFSDeviceCfg->ui32Governor);
+
+	return count;
+}
+
+static DEVICE_ATTR_RW(fw_governor);
+#endif
+
 static int RegisterPDVFSParametersFile(struct devfreq *devfreq)
 {
 	int ret = sysfs_create_file(&devfreq->dev.kobj, &dev_attr_up_threshold.attr);
@@ -670,13 +742,23 @@ static int RegisterPDVFSParametersFile(struct devfreq *devfreq)
 	{
 		dev_warn(&devfreq->dev, "Unable to create down differential file");
 	}
+#if defined(SUPPORT_PDVFS_OPS)
+	ret = sysfs_create_file(&devfreq->dev.kobj, &dev_attr_fw_governor.attr);
+	if (ret < 0)
+	{
+		dev_warn(&devfreq->dev, "Unable to create fw_governor file");
+	}
+#endif
 	return ret;
 }
 
 static void UnregisterPDVFSParametersFile(struct devfreq *devfreq)
 {
-	sysfs_remove_file(&devfreq->dev.kobj, &dev_attr_up_threshold.attr);
+#if defined(SUPPORT_PDVFS_OPS)
+	sysfs_remove_file(&devfreq->dev.kobj, &dev_attr_fw_governor.attr);
+#endif
 	sysfs_remove_file(&devfreq->dev.kobj, &dev_attr_down_differential.attr);
+	sysfs_remove_file(&devfreq->dev.kobj, &dev_attr_up_threshold.attr);
 }
 
 struct dvfs_notifier_block
@@ -883,6 +965,14 @@ PVRSRV_ERROR PDVFSSendFirmwareCommand(struct device *dev,
 			eError = PDVFSSetDownDifferential(psDevInfo, *data);
 			break;
 		}
+#if defined(SUPPORT_PDVFS_OPS)
+		case DEVFREQ_GOV_UPDATE_GOVERNOR:
+		{
+			PVR_DPF((PVR_DBG_MESSAGE, "Send governor = %u", *data));
+			eError = PDVFSSetGovernor(psDevInfo, *data);
+			break;
+		}
+#endif
 		case DEVFREQ_GOV_FIRMWARE_CAPACITY:
 		{
 #if defined(SUPPORT_PDVFS_HEADROOM_EXT)

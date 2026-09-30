@@ -7,6 +7,7 @@
 #include <linux/kernel.h>
 #include <linux/media-bus-format.h>
 
+#include "vs_crtc.h"
 #include "vs_dc_dsc.h"
 #include "vs_dc_dsc_rc_tables.h"
 #include "vs_dc_hw.h"

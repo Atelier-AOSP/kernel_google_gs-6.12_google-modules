@@ -34,7 +34,7 @@ struct gcip_fence_array {
 
 /*
  * Gets the fence objects from fence FD array, @fences. If @check_same_type is true, it will check
- * whether the fence type is all the same or not. If not, it will return -EINVAL error pointer.
+ * whether the fence type is all the same or not. If not, it will return -EPERM error pointer.
  *
  * Returns `struct gcip_fence_array` instance which contains the fence objects. Otherwise, returns
  * an errno pointer.
@@ -70,6 +70,8 @@ void gcip_fence_array_signal_async(struct gcip_fence_array *fence_array, int err
  `struct gcip_fence_array` instance.
  *
  * See the `gcip_fence_waited{_async}` function for details.
+ *
+ * DEPRECATED: Use `gcip_fence_array_waiter_and_signaler_completed{_async}()` functions.
  */
 void gcip_fence_array_waited(struct gcip_fence_array *fence_array, enum iif_ip_type ip);
 void gcip_fence_array_waited_async(struct gcip_fence_array *fence_array, enum iif_ip_type ip);
@@ -81,8 +83,8 @@ void gcip_fence_array_submit_signaler(struct gcip_fence_array *fence_array);
 void gcip_fence_array_submit_waiter(struct gcip_fence_array *fence_array, enum iif_ip_type ip);
 
 /*
- * Submits a waiter of @ip to each fence in @in_fences and a signaler to each fence in @out_fences.
- * Either @in_fences or @out_fences is allowed to be NULL.
+ * Submits a waiter of @ip to each fence in @in_fences/@mid_in_fences and a signaler to each fence
+ * in @out_fences/@mid_out_fences. All of the fence arrays are allowed to be NULL.
  *
  * For the waiter submission, if at least one fence of @in_fences haven't finished the signaler
  * submission, this function will fail and return -EAGAIN.
@@ -97,7 +99,29 @@ void gcip_fence_array_submit_waiter(struct gcip_fence_array *fence_array, enum i
  */
 int gcip_fence_array_submit_waiter_and_signaler(struct gcip_fence_array *in_fences,
 						struct gcip_fence_array *out_fences,
+						struct gcip_fence_array *mid_in_fences,
+						struct gcip_fence_array *mid_out_fences,
 						enum iif_ip_type ip);
+
+/*
+ * Notifies in-fences and out-fences of the completion of waiting on in-fences and signaling
+ * out-fences.
+ *
+ * This function is only meaningful to the IIFs in the arrays.
+ *
+ * If the caller is going to notify fences in the un-sleepable context such as IRQ context, the
+ * async version should be used.
+ */
+void gcip_fence_array_waiter_and_signaler_completed(struct gcip_fence_array *in_fences,
+						    struct gcip_fence_array *out_fences,
+						    struct gcip_fence_array *mid_in_fences,
+						    struct gcip_fence_array *mid_out_fences,
+						    enum iif_ip_type ip);
+void gcip_fence_array_waiter_and_signaler_completed_async(struct gcip_fence_array *in_fences,
+							  struct gcip_fence_array *out_fences,
+							  struct gcip_fence_array *mid_in_fences,
+							  struct gcip_fence_array *mid_out_fences,
+							  enum iif_ip_type ip);
 
 /*
  * Allocates and returns the array of inter-IP fence IDs. The number of IIFs in @fence_array will
@@ -149,7 +173,6 @@ struct dma_fence *gcip_fence_array_merge_ikf(struct gcip_fence_array *fence_arra
  */
 void gcip_fence_array_iif_set_propagate_unblock(struct gcip_fence_array *fence_array);
 
-
 /*
  * Appends @fence to @fence_array.
  *
@@ -177,5 +200,17 @@ int gcip_fence_array_add_iif(struct gcip_fence_array *fence_array, struct iif_fe
  * directly.
  */
 int gcip_fence_array_add_ikf(struct gcip_fence_array *fence_array, struct dma_fence *ikf);
+
+/**
+ * gcip_fence_array_bridge_to_iif() - Converts the array to a pure IIF fence array by bridging.
+ * @fence_array: The GCIP fence array to be converted.
+ * @iif_mgr: The IIF manager to bridge the DMA fences to IIF fences.
+ *
+ * All the DMA fences in the @fence_array will be replaced with the bridging IIF fences.
+ *
+ * Return: 0 on success, or a negative errno on failure.
+ */
+int gcip_fence_array_bridge_to_iif(struct gcip_fence_array *fence_array,
+				   struct iif_manager *iif_mgr);
 
 #endif /* __GCIP_FENCE_ARRAY_H__ */

@@ -127,7 +127,7 @@ static int __mfc_dec_enum_fmt(struct mfc_dev *dev, struct v4l2_fmtdesc *f,
 
 		if (j == f->index) {
 			fmt = &dec_formats[i];
-			strlcpy(f->description, fmt->name,
+			strscpy(f->description, fmt->name,
 				sizeof(f->description));
 			f->pixelformat = fmt->fourcc;
 
@@ -562,6 +562,12 @@ static int mfc_dec_g_fmt_vid_cap_mplane(struct file *file, void *priv,
 
 	if (core_ctx->state >= MFCINST_HEAD_PARSED &&
 	    core_ctx->state < MFCINST_ABORT) {
+		if (mfc_check_dec_resolution(ctx, ctx->img_width, ctx->img_height)) {
+			mfc_ctx_err("Unsupported resolution, %dx%d\n",
+					ctx->img_width, ctx->img_height);
+			return -EINVAL;
+		}
+
 		/* This is run on CAPTURE (decode output) */
 		if (IS_MULTI_MODE(ctx)) {
 			mfc_ctx_info("[2CORE] start the subcore\n");
@@ -737,6 +743,11 @@ static int mfc_dec_s_fmt_vid_out_mplane(struct file *file, void *priv,
 
 	ctx->pix_format = pix_fmt_mp->pixelformat;
 	if ((pix_fmt_mp->width > 0) && (pix_fmt_mp->height > 0)) {
+		if (mfc_check_dec_resolution(ctx, pix_fmt_mp->width, pix_fmt_mp->height)) {
+			mfc_ctx_err("Unsupported resolution, %dx%d\n",
+					pix_fmt_mp->width, pix_fmt_mp->height);
+			return -EINVAL;
+		}
 		ctx->img_height = pix_fmt_mp->height;
 		ctx->img_width = pix_fmt_mp->width;
 	}
@@ -1325,35 +1336,11 @@ static int __mfc_dec_get_ctrl_val(struct mfc_ctx *ctx, struct v4l2_control *ctrl
 	return 0;
 }
 
-/* Get a ctrl */
-static int mfc_dec_g_ctrl(struct file *file, void *priv,
-			struct v4l2_control *ctrl)
+static int __mfc_dec_set_param(struct mfc_ctx *ctx, struct v4l2_control *ctrl)
 {
-	struct mfc_ctx *ctx = fh_to_mfc_ctx(file->private_data);
-	int ret = 0;
-
-	mfc_debug_enter();
-	ret = __mfc_dec_get_ctrl_val(ctx, ctrl);
-	mfc_debug_leave();
-
-	return ret;
-}
-
-/* Set a ctrl */
-static int mfc_dec_s_ctrl(struct file *file, void *priv,
-			 struct v4l2_control *ctrl)
-{
-	struct mfc_ctx *ctx = fh_to_mfc_ctx(file->private_data);
 	struct mfc_dec *dec = ctx->dec_priv;
 	struct mfc_ctx_ctrl *ctx_ctrl;
-	int ret = 0;
 	int found = 0;
-
-	mfc_debug_enter();
-
-	ret = __mfc_dec_check_ctrl_val(ctx, ctrl);
-	if (ret)
-		return ret;
 
 	switch (ctrl->id) {
 	case V4L2_CID_MPEG_VIDEO_DECODER_MPEG4_DEBLOCK_FILTER:
@@ -1477,8 +1464,6 @@ static int mfc_dec_s_ctrl(struct file *file, void *priv,
 		break;
 	}
 
-	mfc_debug_leave();
-
 	return 0;
 }
 
@@ -1570,6 +1555,10 @@ static int mfc_dec_g_selection(struct file *file, void *priv,
 					s->r.width, s->r.height,
 					dec->cr_right, dec->cr_bot,
 					ctx->img_width, ctx->img_height);
+			if (dec->disp_drc.disp_crop_change) {
+				dec->disp_drc.disp_crop_change = 0;
+				mfc_debug(2, "clear disp_crop_change\n");
+			}
 		} else {
 			s->r.left = 0;
 			s->r.top = 0;
@@ -1594,8 +1583,7 @@ static int mfc_dec_g_ext_ctrls(struct file *file, void *priv,
 	int i;
 	int ret = 0;
 
-	if (f->which != V4L2_CTRL_CLASS_CODEC)
-		return -EINVAL;
+	mfc_debug(5, "[CTRLS] which: %#x\n", f->which);
 
 	for (i = 0; i < f->count; i++) {
 		ext_ctrl = (f->controls + i);
@@ -1613,6 +1601,46 @@ static int mfc_dec_g_ext_ctrls(struct file *file, void *priv,
 		mfc_debug(5, "[CTRLS][%d] id: %#x, value: %d\n",
 				i, ext_ctrl->id, ext_ctrl->value);
 	}
+
+	return ret;
+}
+
+static int mfc_dec_s_ext_ctrls(struct file *file, void *priv,
+				struct v4l2_ext_controls *f)
+{
+	struct mfc_ctx *ctx = fh_to_mfc_ctx(file->private_data);
+	struct v4l2_ext_control *ext_ctrl;
+	struct v4l2_control ctrl;
+	int i;
+	int ret = 0;
+
+	mfc_debug_enter();
+
+	mfc_debug(5, "[CTRLS] which: %#x\n", f->which);
+
+	for (i = 0; i < f->count; i++) {
+		ext_ctrl = (f->controls + i);
+
+		ctrl.id = ext_ctrl->id;
+		ctrl.value = ext_ctrl->value;
+
+		ret = __mfc_dec_check_ctrl_val(ctx, &ctrl);
+		if (ret != 0) {
+			f->error_idx = i;
+			break;
+		}
+
+		ret = __mfc_dec_set_param(ctx, &ctrl);
+		if (ret != 0) {
+			f->error_idx = i;
+			break;
+		}
+
+		mfc_debug(5, "[CTRLS][%d] id: %#x, value: %d\n",
+				i, ext_ctrl->id, ext_ctrl->value);
+	}
+
+	mfc_debug_leave();
 
 	return ret;
 }
@@ -1635,10 +1663,9 @@ static const struct v4l2_ioctl_ops mfc_dec_ioctl_ops = {
 	.vidioc_streamon		= mfc_dec_streamon,
 	.vidioc_streamoff		= mfc_dec_streamoff,
 	.vidioc_queryctrl		= mfc_dec_queryctrl,
-	.vidioc_g_ctrl			= mfc_dec_g_ctrl,
-	.vidioc_s_ctrl			= mfc_dec_s_ctrl,
 	.vidioc_g_selection		= mfc_dec_g_selection,
 	.vidioc_g_ext_ctrls		= mfc_dec_g_ext_ctrls,
+	.vidioc_s_ext_ctrls		= mfc_dec_s_ext_ctrls,
 };
 
 const struct v4l2_ioctl_ops *mfc_get_dec_v4l2_ioctl_ops(void)

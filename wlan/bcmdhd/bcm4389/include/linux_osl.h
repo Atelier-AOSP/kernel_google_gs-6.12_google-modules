@@ -1,7 +1,7 @@
 /*
  * Linux OS Independent Layer
  *
- * Copyright (C) 2025, Broadcom.
+ * Copyright (C) 2026, Broadcom.
  *
  *      Unless you and Broadcom execute a separate written software license
  * agreement governing use of this software, this software is licensed to you
@@ -849,7 +849,25 @@ typedef atomic_t osl_atomic_t;
 #endif
 #endif /* BCMDRIVER */
 
-extern void *osl_spin_lock_init(osl_t *osh);
+/*
+ * spin_lock_init() instantiates one lock class key every time this macro is
+ * expanded. Define osl_spin_lock_init() as a macro instead of a function such
+ * that each spinlock instance has its own identity. If all spinlocks would have
+ * the same identity, lockdep would report "WARNING: possible recursive locking
+ * detected" if nested locking occurs.
+ */
+#define osl_spin_lock_init(osh)							\
+	({									\
+		/* Adding 4 bytes since the sizeof(spinlock_t) could be 0 */	\
+		/* if CONFIG_SMP and CONFIG_DEBUG_SPINLOCK are not defined */	\
+		/* and this results in kernel asserts in internal builds. */	\
+		spinlock_t *slock = MALLOC((osh), sizeof(spinlock_t) + 4);	\
+										\
+		if (slock)							\
+			spin_lock_init(slock);					\
+		(void *)slock;							\
+	})
+
 extern void osl_spin_lock_deinit(osl_t *osh, void *lock);
 extern unsigned long osl_spin_lock(void *lock);
 extern void osl_spin_unlock(void *lock, unsigned long flags);

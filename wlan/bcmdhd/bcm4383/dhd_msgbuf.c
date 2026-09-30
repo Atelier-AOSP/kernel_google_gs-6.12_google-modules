@@ -7861,9 +7861,21 @@ BCMFASTPATH(dhd_prot_process_msgbuf_rxcpl)(dhd_pub_t *dhd, int ringtype, uint32 
 				pktid = ltoh32(msg->cmn_hdr.request_id);
 				if (msg->cmn_hdr.flags &
 					BCMPCIE_CMNHDR_FLAGS_WAKE_PACKET) {
-					DHD_ERROR(("%s:Rx: Wakeup Packet received\n",
+					DHD_PRINT(("%s:Rx: Wakeup Packet received\n",
 						__FUNCTION__));
 					prot->rx_wakeup_pkt++;
+
+#if defined(DHD_WAKE_STATUS)
+					/* Check if host was woken up by any packets */
+					if (dhd_bus_get_bus_wake(dhd) > 0) {
+						/* Clear bus_wake */
+						dhd_bus_set_get_bus_wake(dhd, 0);
+						/* Request packet dump for first Rx packet */
+						DHD_PRINT(("%s: set wake pkt dump\n",
+							__FUNCTION__));
+						dhd_bus_set_get_bus_wake_pkt_dump(dhd, 1);
+					}
+#endif /* DHD_WAKE_STATUS */
 				}
 
 #ifdef DHD_PKTID_AUDIT_RING
@@ -9591,6 +9603,12 @@ dhd_prot_event_process(dhd_pub_t *dhd, void *msg)
 		PKTPULL(dhd->osh, pkt, dhd->prot->rx_dataoffset);
 #endif /* !BCM_ROUTER_DHD */
 
+	if (buflen > PKTLEN(dhd->osh, pkt)) {
+		DHD_ERROR(("%s: dongle event_data_len %u posted buf %u clamping\n",
+			__FUNCTION__, buflen, PKTLEN(dhd->osh, pkt)));
+		buflen = (uint16)PKTLEN(dhd->osh, pkt);
+	}
+
 	PKTSETLEN(dhd->osh, pkt, buflen);
 #ifdef DHD_LBUF_AUDIT
 	PKTAUDIT(dhd->osh, pkt);
@@ -9643,6 +9661,12 @@ BCMFASTPATH(dhd_prot_process_infobuf_complete)(dhd_pub_t *dhd, void *buf)
 	if (dhd->prot->rx_dataoffset)
 		PKTPULL(dhd->osh, pkt, dhd->prot->rx_dataoffset);
 #endif /* !BCM_ROUTER_DHD */
+
+	if (buflen > PKTLEN(dhd->osh, pkt)) {
+		DHD_ERROR(("%s: dongle info_data_len %u posted buf %u clamping\n",
+			__FUNCTION__, buflen, PKTLEN(dhd->osh, pkt)));
+		buflen = (uint16)PKTLEN(dhd->osh, pkt);
+	}
 
 	PKTSETLEN(dhd->osh, pkt, buflen);
 #ifdef DHD_LBUF_AUDIT
@@ -10046,6 +10070,11 @@ BCMFASTPATH(dhd_prot_txdata)(dhd_pub_t *dhd, void *PKTBUF, uint8 ifidx)
 
 #ifdef DHD_ART
 	if (art_pkt) {
+		if (pktlen < TXPOST_EXT_ART_HDR_LEN) {
+			DHD_ERROR(("%s: invalid ART packet length %u < %u\n",
+				__FUNCTION__, pktlen, TXPOST_EXT_ART_HDR_LEN));
+			goto err_rollback_idx;
+		}
 		pktdata = PKTPULL(dhd->osh, PKTBUF, TXPOST_EXT_ART_HDR_LEN);
 		pktlen  = PKTLEN(dhd->osh, PKTBUF);
 		/* Set HOST SFH LLC flag in the Tx descriptor */
@@ -11995,6 +12024,7 @@ int dhd_d2h_h2d_ring_dump(dhd_pub_t *dhd, void *file, const void *user_buf,
 	int ret = 0;
 	uint16 h2d_flowrings_total;
 	uint16 flowid;
+	flow_ring_node_t *flow_ring_node;
 
 	if (!(dhd) || !(dhd->prot)) {
 		goto exit;
@@ -12033,6 +12063,20 @@ int dhd_d2h_h2d_ring_dump(dhd_pub_t *dhd, void *file, const void *user_buf,
 		goto exit;
 	}
 	FOREACH_RING_IN_FLOWRINGS_POOL(prot, ring, flowid, h2d_flowrings_total) {
+		flow_ring_node = dhd_flow_ring_node(dhd, flowid);
+		if (!flow_ring_node || !flow_ring_node->active) {
+			/* Write zero-length stub: max_items=0, item_len=0 */
+			uint16 zero = 0;
+			ret = dhd_export_debug_data((char *)&zero, file, user_buf,
+				sizeof(zero), (int *)file_posn);
+			if (ret < 0)
+				goto exit;
+			ret = dhd_export_debug_data((char *)&zero, file, user_buf,
+				sizeof(zero), (int *)file_posn);
+			if (ret < 0)
+				goto exit;
+			continue;
+		}
 		ret = dhd_ring_write(dhd, ring, file, user_buf, file_posn);
 		if (ret < 0) {
 			goto exit;
@@ -18211,6 +18255,13 @@ dhd_fill_art_info(dhd_pub_t *dhd, void *pktbuf, void *txdesc, uint32 item_len)
 
 	if (item_len >= (offset_len + TXPOST_EXT_TAG_LEN_ART)) {
 		void *pktdata = PKTDATA(dhd->osh, pktbuf);
+		uint32 pktlen = PKTLEN(dhd->osh, pktbuf);
+
+		if (pktlen < TXPOST_EXT_ART_HDR_LEN) {
+			DHD_ERROR(("%s invalid ART header length: %u < %u\n",
+				__FUNCTION__, pktlen, TXPOST_EXT_ART_HDR_LEN));
+			return;
+		}
 		art_info = (txpost_wi_art_info_t *) (((uint8 *)txdesc) + offset_len);
 		art_info->ext_tag = TXPOST_EXT_TAG_TYPE_ART;
 		memcpy_s(art_info->art_hdr, TXPOST_EXT_ART_HDR_LEN,
@@ -18254,6 +18305,7 @@ BCMFASTPATH(dhd_prot_process_msgbuf_rxcpl_packet)(dhd_pub_t *dhd, void *_msg)
 	int ifidx = 0;
 	void *pkt;
 	uint32 pktid;
+	uint16 fw_len = ltoh16(msg->data_len);
 
 	pktid = ltoh32(msg->cmn_hdr.request_id);
 	if (msg->cmn_hdr.flags & BCMPCIE_CMNHDR_FLAGS_WAKE_PACKET) {
@@ -18275,8 +18327,12 @@ BCMFASTPATH(dhd_prot_process_msgbuf_rxcpl_packet)(dhd_pub_t *dhd, void *_msg)
 		PKTPULL(dhd->osh, pkt, prot->rx_dataoffset);
 	}
 
-	/* Actual length of the packet */
-	PKTSETLEN(dhd->osh, pkt, ltoh16(msg->data_len));
+	if (fw_len > PKTLEN(dhd->osh, pkt)) {
+		DHD_ERROR(("%s: dongle data_len %u > posted %u\n",
+			__FUNCTION__, fw_len, PKTLEN(dhd->osh, pkt)));
+		fw_len = (uint16)PKTLEN(dhd->osh, pkt);
+	}
+	PKTSETLEN(dhd->osh, pkt, fw_len);
 	DHD_PKTTAG_SET_IFID((dhd_pkttag_fr_t *)PKTTAG(pkt), ifidx);
 	dhd_prot_rx_frame(dhd, pkt, ifidx, 1);
 

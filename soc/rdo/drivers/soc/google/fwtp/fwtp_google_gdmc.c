@@ -17,6 +17,7 @@
 #include <soc/google/goog_mba_nq_xport.h>
 
 #include "fwtp.h"
+#include "fwtp_decode.h"
 #include "fwtp_protocol.h"
 
 /*******************************************************************************
@@ -38,6 +39,7 @@
  * @dma_base: Base address of DMA memory.
  * @dma_base_phys: Physical base address of DMA memory.
  * @debugfs_root: Root debugfs directory of device.
+ * @decoder: Tracepoint decoder instance for this device.
  */
 struct fwtp_google_gdmc_dev {
 	struct fwtp_dev base;
@@ -49,6 +51,7 @@ struct fwtp_google_gdmc_dev {
 	void *dma_base;
 	dma_addr_t dma_base_phys;
 	struct dentry *debugfs_root;
+	struct fwtp_decoder decoder;
 };
 
 /**
@@ -85,7 +88,29 @@ static fwtp_error_code_t fwtp_google_gdmc_send_message(struct fwtp_if *fwtp_if,
 						       u16 tx_msg_data_size,
 						       u16 *rx_msg_data_size);
 static int fwtp_google_gdmc_probe(struct platform_device *pdev);
-static int fwtp_google_gdmc_remove(struct platform_device *pdev);
+static void fwtp_google_gdmc_remove(struct platform_device *pdev);
+
+/*******************************************************************************
+ * GDMC tracepoint post-processing.
+ ******************************************************************************/
+
+static enum tracepoint_handle test_string_handler(const char *tp_string,
+						  u32 payload, u64 timestamp)
+{
+	pr_info("%s received: Timestamp: %llu, Payload: %u\n", tp_string,
+		timestamp, payload);
+	return CLIENT_TP_HANDLING_COMPLETE;
+}
+
+static struct client_tracepoint test_string_tp = {
+	.enabled = true,
+	.tp_string = "Test string",
+	.handler = test_string_handler,
+};
+
+static struct client_tracepoint *gdmc_tracepoints[] = {
+	&test_string_tp,
+};
 
 /*******************************************************************************
  * Firmware tracepoint interface functions.
@@ -177,7 +202,7 @@ static fwtp_error_code_t fwtp_google_gdmc_send_message(struct fwtp_if *fwtp_if,
 	       local_rx_msg_data_size);
 	*rx_msg_data_size = local_rx_msg_data_size;
 
-	return 0;
+	return kFwtpOk;
 }
 
 /**
@@ -208,13 +233,12 @@ static void fwtp_google_gdmc_host_cb(void *msg, void *priv_data)
  */
 static void fwtp_google_gdmc_handle_ring_notify(struct work_struct *work)
 {
-	struct fwtp_google_gdmc_dev *fwtp_google_gdmc_dev =
-		container_of(work, struct fwtp_google_gdmc_dev,
-			     ring_notify_work);
+	struct fwtp_google_gdmc_dev *fwtp_google_gdmc_dev = container_of(
+		work, struct fwtp_google_gdmc_dev, ring_notify_work);
 	struct fwtp_dev *fwtp_dev = &(fwtp_google_gdmc_dev->base);
 
 	fwtp_ipc_client_print_tracepoints(&(fwtp_dev->fwtp_ipc_client),
-					  &(fwtp_dev->printer_ctx));
+					  &(fwtp_dev->printer_ctx), false);
 }
 
 /*******************************************************************************
@@ -238,7 +262,7 @@ static int google_gdmc_tracepoint_debugfs_write_tracepoint_poll(void *data,
 	struct fwtp_dev *fwtp_dev = &(fwtp_google_gdmc_dev->base);
 
 	fwtp_ipc_client_print_tracepoints(&(fwtp_dev->fwtp_ipc_client),
-					  &(fwtp_dev->printer_ctx));
+					  &(fwtp_dev->printer_ctx), false);
 
 	return 0;
 }
@@ -265,19 +289,17 @@ static int google_gdmc_tracepoint_debugfs_write_tracepoint_subscribe(void *data,
 {
 	struct fwtp_google_gdmc_dev *fwtp_google_gdmc_dev = data;
 	struct fwtp_dev *fwtp_dev = &(fwtp_google_gdmc_dev->base);
-	struct fwtp_msg_ring_subscribe msg_subscribe;
-	uint16_t rx_msg_data_size;
+	bool enable = (val != 0);
 	fwtp_error_code_t err;
 
+	/* Enable or disable tracepoint decoding. */
+	fwtp_decoder_enable(&(fwtp_google_gdmc_dev->decoder), fwtp_dev, enable);
+
 	/* Subscribe or unsubscribe to GDMC tracepoints. */
-	msg_subscribe.base.type = kFwtpMsgTypeRingSubscribe;
-	msg_subscribe.ring_num = fwtp_dev->fwtp_ipc_client.ring_num;
-	msg_subscribe.start = (val != 0 ? 1 : 0);
-	msg_subscribe.notify_byte_count = FWTP_GOOGLE_GDMC_NOTIFY_BYTE_COUNT;
-	err = fwtp_dev->fwtp_ipc_client.fwtp_if
-		      .send_message(&(fwtp_dev->fwtp_ipc_client.fwtp_if),
-				    &msg_subscribe, sizeof(msg_subscribe),
-				    sizeof(msg_subscribe), &rx_msg_data_size);
+	err = fwtp_ipc_client_subscribe(&(fwtp_dev->fwtp_ipc_client), enable,
+					fwtp_dev->notify_byte_count);
+	if (err != kFwtpOk)
+		return -EIO;
 
 	return 0;
 }
@@ -304,6 +326,7 @@ static int fwtp_google_gdmc_probe(struct platform_device *pdev)
 	struct fwtp_dev *fwtp_dev;
 	struct device_node *dma_reserved_mem_node = NULL;
 	struct reserved_mem *dma_reserved_mem;
+	struct dentry *dentry;
 	int ret = 0;
 
 	/* Log the start of probing. */
@@ -353,10 +376,10 @@ static int fwtp_google_gdmc_probe(struct platform_device *pdev)
 	fwtp_google_gdmc_dev->registered_gdmc_host_cb = true;
 
 	/* Get DMA memory. */
-	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(36));
 	if (ret) {
 		dev_err(dev,
-			"Failed to set DMA mask to 32 bits with error %d.\n",
+			"Failed to set DMA mask to 36 bits with error %d.\n",
 			ret);
 		goto out;
 	}
@@ -382,10 +405,9 @@ static int fwtp_google_gdmc_probe(struct platform_device *pdev)
 		goto out;
 	}
 	fwtp_google_gdmc_dev->reserved_mem_initialized = true;
-	fwtp_google_gdmc_dev->dma_base =
-		dma_alloc_coherent(dev, fwtp_google_gdmc_dev->dma_size,
-				   &fwtp_google_gdmc_dev->dma_base_phys,
-				   GFP_KERNEL);
+	fwtp_google_gdmc_dev->dma_base = dma_alloc_coherent(
+		dev, fwtp_google_gdmc_dev->dma_size,
+		&fwtp_google_gdmc_dev->dma_base_phys, GFP_KERNEL);
 	if (!fwtp_google_gdmc_dev->dma_base) {
 		dev_err(dev, "Failed to allocate DMA memory.\n");
 		ret = -ENOMEM;
@@ -393,10 +415,10 @@ static int fwtp_google_gdmc_probe(struct platform_device *pdev)
 	}
 	fwtp_google_gdmc_dev->debugfs_root =
 		debugfs_create_dir(dev_name(dev), NULL);
-	if (!fwtp_google_gdmc_dev->debugfs_root) {
+	if (IS_ERR(fwtp_google_gdmc_dev->debugfs_root)) {
 		dev_err(dev,
 			"Failed to create a debugfs directory for GDMC.\n");
-		ret = -ENOENT;
+		ret = PTR_ERR(fwtp_google_gdmc_dev->debugfs_root);
 		goto out;
 	}
 
@@ -405,10 +427,15 @@ static int fwtp_google_gdmc_probe(struct platform_device *pdev)
 	fwtp_dev->dev = dev;
 	fwtp_dev->fwtp_ipc_client.fwtp_if.send_message =
 		fwtp_google_gdmc_send_message;
+	fwtp_dev->fwtp_ipc_client.client_ring_list[0].ring_num = 0;
+	fwtp_dev->fwtp_ipc_client.client_ring_list[1].ring_num = 1;
+	fwtp_dev->fwtp_ipc_client.client_ring_count = 2;
 	fwtp_dev->printer_ctx.name = "gdmc";
 	fwtp_dev->log_enabled = true;
 	fwtp_dev->ftrace_enabled = true;
 	fwtp_dev->root_debugfs = fwtp_google_gdmc_dev->debugfs_root;
+	fwtp_dev->notify_byte_count = FWTP_GOOGLE_GDMC_NOTIFY_BYTE_COUNT;
+	fwtp_dev->add_tracepoint_ring_num = FWTP_RING_NUM_ALL;
 	ret = fwtp_dev_init(fwtp_dev);
 	if (ret) {
 		dev_err(dev,
@@ -417,14 +444,36 @@ static int fwtp_google_gdmc_probe(struct platform_device *pdev)
 		goto out;
 	}
 
-	debugfs_create_file("request_poll", 0220,
-			    fwtp_google_gdmc_dev->debugfs_root,
-			    fwtp_google_gdmc_dev,
-			    &google_gdmc_tracepoint_debugfs_fops_tracepoint_poll);
-	debugfs_create_file(
+	dentry = debugfs_create_file(
+		"request_poll", 0220, fwtp_google_gdmc_dev->debugfs_root,
+		fwtp_google_gdmc_dev,
+		&google_gdmc_tracepoint_debugfs_fops_tracepoint_poll);
+	if (IS_ERR(dentry)) {
+		dev_err(dev, "Failed to create request_poll debugfs file.\n");
+		ret = PTR_ERR(dentry);
+		goto out;
+	}
+	dentry = debugfs_create_file(
 		"request_subscribe", 0220, fwtp_google_gdmc_dev->debugfs_root,
 		fwtp_google_gdmc_dev,
 		&google_gdmc_tracepoint_debugfs_fops_tracepoint_subscribe);
+	if (IS_ERR(dentry)) {
+		dev_err(dev,
+			"Failed to create request_subscribe debugfs file.\n");
+		ret = PTR_ERR(dentry);
+		goto out;
+	}
+
+	/* Initialize tracepoint decoder. */
+	ret = fwtp_decoder_init(&(fwtp_google_gdmc_dev->decoder),
+				gdmc_tracepoints, ARRAY_SIZE(gdmc_tracepoints));
+	if (ret) {
+		dev_err(dev,
+			"Failed to initialize tracepoint decoder with error %d.\n",
+			ret);
+		goto out;
+	}
+	fwtp_dev->decoder = &(fwtp_google_gdmc_dev->decoder);
 
 out:
 	/* Clean up. */
@@ -443,7 +492,7 @@ out:
  *
  * @pdev: The platform device to remove.
  */
-static int fwtp_google_gdmc_remove(struct platform_device *pdev)
+static void fwtp_google_gdmc_remove(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct fwtp_google_gdmc_dev *fwtp_google_gdmc_dev;
@@ -454,7 +503,7 @@ static int fwtp_google_gdmc_remove(struct platform_device *pdev)
 	 */
 	fwtp_google_gdmc_dev = platform_get_drvdata(pdev);
 	if (!fwtp_google_gdmc_dev)
-		return 0;
+		return;
 	platform_set_drvdata(pdev, NULL);
 
 	debugfs_remove_recursive(fwtp_google_gdmc_dev->debugfs_root);
@@ -484,8 +533,6 @@ static int fwtp_google_gdmc_remove(struct platform_device *pdev)
 
 	/* Log removal. */
 	dev_dbg(dev, "Removed Google GDMC firmware tracepoint device.\n");
-
-	return 0;
 }
 
 /*******************************************************************************

@@ -106,6 +106,7 @@
 #if defined(WL_CFG80211)
 #include <wl_cfg80211.h>
 #include <wl_cfgvif.h>
+#include <wl_cfgscan.h>
 #ifdef WL_BAM
 #include <wl_bam.h>
 #endif	/* WL_BAM */
@@ -501,10 +502,6 @@ dhd_pub_t *g_dhd_pub;
 #endif /* CONFIG_EXYNOS_S2MPU */
 #endif /* CONFIG_ARCH_EXYNOS */
 #endif /* DHD_EXYNOS_S2MPU */
-
-#ifdef WL_CFG80211
-#include <wl_cfgscan.h>
-#endif /* WL_CFG80211 */
 
 
 #ifdef WL_STATIC_IF
@@ -3069,7 +3066,8 @@ _dhd_set_mac_address(dhd_info_t *dhd, int ifidx, uint8 *addr)
 	ret = dhd_iovar(&dhd->pub, ifidx, "cur_etheraddr", (char *)addr,
 			ETHER_ADDR_LEN, NULL, 0, TRUE);
 	if (ret < 0) {
-		DHD_ERROR(("%s: set cur_etheraddr failed\n", dhd_ifname(&dhd->pub, ifidx)));
+		DHD_ERROR(("%s: set cur_etheraddr failed. ret=%d\n",
+			dhd_ifname(&dhd->pub, ifidx), ret));
 	} else {
 		NETDEV_ADDR_SET(dhd->iflist[ifidx]->net, ETHER_ADDR_LEN, addr, ETHER_ADDR_LEN);
 		if (ifidx == 0)
@@ -4553,6 +4551,18 @@ dhd_check_shinfo_nrfrags(dhd_pub_t *dhdp, void *pktbuf,
 		return BCME_ERROR;
 
 	skb = PKTTONATIVE(dhdp->osh, pktbuf);
+	if (unlikely(!skb)) {
+		DHD_ERROR(("NULL skb pktid=%u\n", pktid));
+		return BCME_ERROR;
+	}
+
+	if (unlikely(!skb->head || !skb->end)) {
+		DHD_ERROR(("Invalid skb: skb=%px head=%px end=%u pktid=%u\n",
+			skb, skb->head, skb->end, pktid));
+		PKTCFREE(dhdp->osh, pktbuf, FALSE);
+		return BCME_ERROR;
+	}
+
 	shinfo = skb_shinfo(skb);
 
 	if (shinfo->nr_frags || shinfo->tx_flags) {
@@ -5523,7 +5533,6 @@ dhd_set_monitor_ioctl(dhd_pub_t *dhdp, int ifidx, bool val)
 	return ret;
 }
 
-#define CMD_TX_ACTIVE 0x1
 int
 dhd_set_art_tx_active(dhd_pub_t *dhd, u8 ifidx, bool enable)
 {
@@ -5536,8 +5545,8 @@ dhd_set_art_tx_active(dhd_pub_t *dhd, u8 ifidx, bool enable)
 	pxtlv->len = sizeof(u32);
 	pxtlv->data[0] = 0x1;
 
-	ret = bcm_pack_xtlv_entry((uint8 **)&pxtlv, &mybuf_len, CMD_TX_ACTIVE, sizeof(enable),
-			(const u8 *)&enable, BCM_XTLV_OPTION_ALIGN32);
+	ret = bcm_pack_xtlv_entry((uint8 **)&pxtlv, &mybuf_len, WL_ART_CMD_TXACTIVE, sizeof(enable),
+		(const u8 *)&enable, BCM_XTLV_OPTION_ALIGN32);
 	if (ret != BCME_OK) {
 		ret = -EINVAL;
 		DHD_ERROR(("%s failed to pack tx enable, err: %s\n",
@@ -5557,6 +5566,41 @@ dhd_set_art_tx_active(dhd_pub_t *dhd, u8 ifidx, bool enable)
 }
 
 #define DEF_MONITOR_CHSPEC htod16(0xe09b)
+
+#ifdef WONDERTAP
+int
+dhd_set_art_tx_rate_mask(dhd_pub_t *dhd, u8 ifidx, uint8 tx_rate_mask)
+{
+	int ret = BCME_OK;
+	bcm_xtlv_t *pxtlv = NULL;
+	uint8 mybuf[WLC_IOCTL_SMLEN];
+	uint16 mybuf_len = sizeof(mybuf);
+	pxtlv = (bcm_xtlv_t *)mybuf;
+
+	pxtlv->len = sizeof(u32);
+	pxtlv->data[0] = 0x1;
+
+	ret = bcm_pack_xtlv_entry((uint8 **)&pxtlv, &mybuf_len, WL_ART_CMD_CONN_SELECT,
+		sizeof(tx_rate_mask), (const u8 *)&tx_rate_mask, BCM_XTLV_OPTION_ALIGN32);
+	if (ret != BCME_OK) {
+		ret = -EINVAL;
+		DHD_ERROR(("%s failed to pack tx_rate_mask, err: %s\n",
+			__FUNCTION__, bcmerrorstr(ret)));
+		return ret;
+	}
+
+	ret = dhd_iovar(dhd, ifidx, "art", (char *)&mybuf, sizeof(mybuf), NULL, 0, TRUE);
+	if (ret < 0) {
+		DHD_ERROR(("%s ART tx_rate_mask (0x%x) set fail, err: %s\n",
+			__FUNCTION__, tx_rate_mask, bcmerrorstr(ret)));
+	} else {
+		DHD_ERROR(("%s ART tx_rate_mask (0x%x) set pass\n",
+			__FUNCTION__, tx_rate_mask));
+	}
+
+	return ret;
+}
+#endif /* WONDERTAP */
 
 static int
 dhd_monitor_open(struct net_device *net)
@@ -5597,7 +5641,6 @@ dhd_monitor_open(struct net_device *net)
 	}
 #ifdef DHD_ART
 	else {
-		u8 random_mac_addr[ETH_ALEN];
 		DHD_PRINT(("dhd_monitor_open: ART mode\n"));
 
 #ifdef WL_CFG80211
@@ -5605,12 +5648,20 @@ dhd_monitor_open(struct net_device *net)
 		wl_cfgscan_scan_abort(cfg);
 #endif /* WL_CFG80211 */
 
-		RANDOM_BYTES(random_mac_addr, ETHER_ADDR_LEN);
-		ETHER_SET_UNICAST(random_mac_addr);
-		ETHER_SET_LOCALADDR(random_mac_addr);
+		/* If art_mac_addr is not initialized, use random macaddr */
+		if (ETHER_ISNULLADDR(dhdp->art_mac_addr)) {
+			u8 random_mac_addr[ETH_ALEN];
+			DHD_PRINT(("dhd_monitor_open: ART mode\n"));
+			RANDOM_BYTES(random_mac_addr, ETHER_ADDR_LEN);
+			ETHER_SET_UNICAST(random_mac_addr);
+			ETHER_SET_LOCALADDR(random_mac_addr);
+			wdev = wl_cfg80211_add_if(cfg, primary_ndev,
+				WL_IF_TYPE_ART, net->name, random_mac_addr);
+		} else {
+			wdev = wl_cfg80211_add_if(cfg, primary_ndev,
+				WL_IF_TYPE_ART, net->name, dhdp->art_mac_addr);
+		}
 
-		wdev = wl_cfg80211_add_if(cfg, primary_ndev,
-			WL_IF_TYPE_ART, net->name, random_mac_addr);
 		if (!wdev) {
 			ret = -ENODEV;
 			goto exit;
@@ -5637,7 +5688,11 @@ dhd_monitor_open(struct net_device *net)
 			goto exit;
 		}
 #endif /* WL_CFG80211 */
-
+#ifdef WONDERTAP
+		if (dhdp->rate_adaptation_enable) {
+			dhd_set_art_tx_rate_mask(dhdp, ifidx, dhdp->tx_rate_mask);
+		}
+#endif /* WONDERTAP */
 		ret = dhd_set_art_tx_active(dhdp, ifidx, TRUE);
 		if (ret < 0) {
 			goto exit;
@@ -5756,7 +5811,7 @@ dhd_monitor_stop(struct net_device *net)
 	DHD_PRINT(("%s : enable RPM\n", __FUNCTION__));
 	DHD_ART_WAKE_UNLOCK(&dhd->pub);
 	/* clear filter bssid after use */
-	bzero(&cfg->art_bssid, ETH_ALEN);
+	bzero(&dhd->pub.art_bssid, ETH_ALEN);
 #endif /* DHD_ART */
 exit:
 	return ret;
@@ -6136,7 +6191,14 @@ dhd_add_monitor_if(dhd_info_t *dhd)
 		return;
 	}
 
-	devname = "radiotap";
+#ifdef WONDERTAP
+	if (!(dhdp->op_mode & DHD_FLAG_MONITOR_MODE)) {
+		devname = "wondertap";
+	} else
+#endif /* WONDERTAP */
+	{
+		devname = "radiotap";
+	}
 
 #ifdef DHD_ART
 	RANDOM_BYTES(ea_addr.octet, ETHER_ADDR_LEN);
@@ -6296,7 +6358,14 @@ dhd_del_monitor_if(dhd_info_t *dhd)
 	}
 
 #ifdef DHD_ART
-	 dhd_remove_static_if(&dhd->pub, dhd->monitor_dev, FALSE);
+	/*
+	 * When called from dhd_detach via dhdpcie_pci_remove (sysfs remove), RTNL is NOT held
+	 * and need_rtnl_lock must be TRUE so dhd_unregister_net acquires it.
+	 *
+	 * When called from dhd_pri_stop (normal WiFi-off, RTNL held by netdev
+	 * layer), need_rtnl_lock must be FALSE to avoid a deadlock.
+	 */
+	dhd_remove_static_if(&dhd->pub, dhd->monitor_dev, !rtnl_is_locked());
 #else
 	if (dhd->monitor_dev->reg_state == NETREG_UNINITIALIZED) {
 		free_netdev(dhd->monitor_dev);
@@ -6332,11 +6401,20 @@ dhd_set_monitor(dhd_pub_t *pub, int ifidx, int val)
 
 	dhd_net_if_lock_local(dhd);
 	if (!val) {
+#ifndef WL_CFG80211_MONITOR
+		pub->monitor_iface_up = FALSE;
+#endif /* WL_CFG80211_MONITOR */
 		/* Delete monitor */
 		dhd_del_monitor_if(dhd);
 	} else {
 		/* Add monitor */
 		dhd_add_monitor_if(dhd);
+#ifndef WL_CFG80211_MONITOR
+		/* For FC WL_CFG80211_MONITOR is not defined. So set monitor iface up
+		 * once the monitor interface is up in FW
+		 */
+		pub->monitor_iface_up = TRUE;
+#endif /* WL_CFG80211_MONITOR */
 	}
 	dhd->monitor_type[ifidx] = val;
 	/* FW always sends monitor packets on interface zero
@@ -7002,6 +7080,16 @@ dhd_stop(struct net_device *net)
 	dhd_info_t *dhd = DHD_DEV_INFO(net);
 	int timeleft = 0;
 	uint32 bitmask = (uint32)-1;
+
+	if (unlikely(!net)) {
+		DHD_ERROR(("%s: net is NULL\n", __FUNCTION__));
+		return BCME_ERROR;
+	}
+
+	if (!dhd) {
+		DHD_PRINT(("%s: dhd is NULL, already detached\n", __FUNCTION__));
+		return 0;
+	}
 
 	DHD_PRINT(("%s: ENTER\n", __FUNCTION__));
 	DHD_OS_WAKE_LOCK(&dhd->pub);
@@ -7929,6 +8017,28 @@ dhd_check_cfg_in_progress(dhd_pub_t *dhdp)
 #endif /* WL_CFG80211 */
 	return FALSE;
 }
+
+#if defined(CONFIG_IPV6) && defined(IPV6_NDO_SUPPORT)
+static void
+dhd_set_ipv6_addr_limit(struct net_device *dev, int limit)
+{
+	struct inet6_dev *i6dev;
+
+	i6dev = __in6_dev_get(dev);
+	if (!i6dev) {
+		DHD_ERROR(("%s: no inet6_dev for %s\n",
+			__func__, dev->name));
+		return;
+	}
+
+	if (i6dev->cnf.max_addresses > limit) {
+		i6dev->cnf.max_addresses = limit;
+		DHD_ERROR(("%s: %s max_addresses=%d\n",
+			__func__, dev->name,
+			i6dev->cnf.max_addresses));
+	}
+}
+#endif /* CONFIG_IPV6 && NDO_CONFIG_SUPPORT */
 
 #if defined(WL_STATIC_IF) && defined(WL_CFG80211)
 /*
@@ -12102,6 +12212,11 @@ dhd_get_fw_capabilities(dhd_pub_t *dhd)
 
 	int ret = 0;
 	uint32 cap_buf_size = sizeof(dhd->fw_capabilities);
+
+	/* Validate that feature bit definitions for SET1 and SET2 do not overlap */
+	STATIC_ASSERT(WLC_CAPEXT_FEATURE_SET1_MAX < WLC_CAPEXT_FEATURE_SET2_BUCKET_START);
+	STATIC_ASSERT((WLC_CAPEXT_FEATURE_SET2_BUCKET_END + 1u) == WLC_CAPEXT_FEATURE_BITPOS_MAX);
+
 	bzero(dhd->fw_capabilities, cap_buf_size);
 	if (dhd->wlc_ver_major < 17) {
 		ret = dhd_iovar(dhd, 0, "cap", NULL, 0, dhd->fw_capabilities, (cap_buf_size - 1),
@@ -15653,6 +15768,10 @@ _dhd_register_if(dhd_pub_t *dhdp, int ifidx, bool need_rtnl_lock, dhd_if_t *ifp)
 		MAC2STRDBG(net->dev_addr)));
 #endif /* CUSTOMER_HW4_DEBUG */
 
+#if defined(CONFIG_IPV6) && defined(IPV6_NDO_SUPPORT)
+	dhd_set_ipv6_addr_limit(net, NDO_MAX_HOST_IP_ENTRIES);
+#endif /* CONFIG_IPV6 && NDO_CONFIG_SUPPORT */
+
 #if defined(OEM_ANDROID) && (defined(BCMPCIE) || defined(BCMLXSDMMC))
 	if (!ifp->static_if && ifidx == 0) {
 #ifdef BCMLXSDMMC
@@ -15823,37 +15942,41 @@ dhd_bus_detach(dhd_pub_t *dhdp)
 void
 dhd_pri_dev_close(dhd_pub_t *dhdp)
 {
-	dhd_info_t *dhd;
-	dhd_if_t *ifp;
-	struct net_device *dev = NULL;
-
-	dhd = (dhd_info_t *)dhdp->info;
-	if (!dhd)
-		return;
-
 	DHD_PRINT(("%s\n", __FUNCTION__));
 
 #ifdef DHD_PCIE_RUNTIMEPM
 	dhdpcie_runtime_bus_wake(dhdp, TRUE, dhd_pri_dev_close);
 #endif /* DHD_PCIE_RUNTIMEPM */
 
-	/* primary interface 0 */
-	ifp = dhd->iflist[0];
-	if (ifp && ifp->net) {
-		dev = ifp->net;
-	}
+	if (!dhdp)
+		return;
 
-	if (dev) {
-		rtnl_lock();
-		if (dev->flags & IFF_UP) {
-			/* If IFF_UP is still up, it indicates that
-			 * "ifconfig wlan0 down" hasn't been called.
-			 * So invoke dev_close explicitly here to
-			 * bring down the interface.
-			 */
-			DHD_TRACE(("IFF_UP flag is up. Enforcing dev_close from detach \n"));
-			dev_close(dev);
-		}
+	dhd_force_close_primary_dev(dhdp);
+}
+
+void
+dhd_force_close_primary_dev(dhd_pub_t *dhdp)
+{
+	struct net_device *dev = NULL;
+
+	if (!dhdp)
+		return;
+
+	dev = dhd_linux_get_primary_netdev(dhdp);
+	if (!dev)
+		return;
+	if (!(dev->flags & IFF_UP))
+		return;
+
+	if (!rtnl_trylock()) {
+		/* If rtnl lock is held,
+		 * skip this and let the unregister context handle it.
+		 */
+		DHD_ERROR(("%s: skip dev_close as rtnl_lock is already held\n",
+			__FUNCTION__));
+	} else {
+		DHD_TRACE(("Enforcing primary netdev close from force-close wrapper\n"));
+		dev_close(dev);
 		rtnl_unlock();
 	}
 }
@@ -15960,6 +16083,10 @@ void dhd_detach(dhd_pub_t *dhdp)
 	}
 #endif /* CONFIG_HAS_EARLYSUSPEND && DHD_USE_EARLYSUSPEND */
 
+#ifdef WL_MONITOR
+	dhd_del_monitor_if(dhd);
+#endif /* WL_MONITOR */
+
 	if (dhdp->dbg) {
 #ifdef DHD_DMPD
 		dhd_dmpd_detach(dhdp);
@@ -15981,10 +16108,11 @@ void dhd_detach(dhd_pub_t *dhdp)
 		int i = 1;
 
 		/* Cleanup virtual interfaces */
+		rtnl_lock();
 		dhd_net_if_lock_local(dhd);
 		for (i = 1; i < DHD_MAX_IFS; i++) {
 			if (dhd->iflist[i] && !(dhd->iflist[i]->static_if)) {
-				dhd_remove_if(&dhd->pub, i, TRUE);
+				dhd_remove_if(&dhd->pub, i, FALSE);
 			}
 		}
 
@@ -15992,11 +16120,12 @@ void dhd_detach(dhd_pub_t *dhdp)
 		for (i = 0; i < DHD_MAX_STATIC_IFS; i++) {
 			dhd_if_t *static_ifp = dhd->static_iflist[i];
 			if (static_ifp && static_ifp->net) {
-				dhd_remove_static_if(&dhd->pub, static_ifp->net, TRUE);
+				dhd_remove_static_if(&dhd->pub, static_ifp->net, FALSE);
 			}
 		}
 #endif /* WL_STATIC_IF */
 		dhd_net_if_unlock_local(dhd);
+		rtnl_unlock();
 
 		/* 'ifp' indicates primary interface 0, clean it up. */
 		if (ifp && ifp->net) {
@@ -16266,9 +16395,6 @@ void dhd_detach(dhd_pub_t *dhdp)
 	/* memory waste feature list initilization */
 	dhd_mw_list_delete(dhdp, &(dhdp->mw_list_head));
 #endif /* DHD_DEBUG */
-#ifdef WL_MONITOR
-	dhd_del_monitor_if(dhd);
-#endif /* WL_MONITOR */
 #ifdef DHD_LOGGER
 	if ((dhd_logger == TRUE) && (dhdp->logger)) {
 		/* detach dhd logger interface */
@@ -19477,8 +19603,17 @@ int net_os_send_hang_message_reason(struct net_device *dev, const char *string_n
 
 int dhd_net_wifi_platform_set_power(struct net_device *dev, bool on, unsigned long delay_msec)
 {
-	dhd_info_t *dhd = DHD_DEV_INFO(dev);
-	return wifi_platform_set_power(dhd->adapter, on, delay_msec);
+	int ret = BCME_ERROR;
+
+	if (dev) {
+		dhd_info_t *dhd = DHD_DEV_INFO(dev);
+
+		if (dhd && dhd->adapter) {
+			ret = wifi_platform_set_power(dhd->adapter, on, delay_msec);
+		}
+	}
+
+	return ret;
 }
 
 int dhd_wifi_platform_set_power(dhd_pub_t *pub, bool on)
@@ -20140,9 +20275,20 @@ void dhd_wk_lock_stats_dump(dhd_pub_t *dhdp)
 
 int dhd_os_wake_lock(dhd_pub_t *pub)
 {
-	dhd_info_t *dhd = (dhd_info_t *)(pub->info);
+	dhd_info_t *dhd;
 	unsigned long flags;
 	int ret = 0;
+
+	if (unlikely(!pub)) {
+		DHD_ERROR(("%s: pub is NULL\n", __FUNCTION__));
+		return 0;
+	}
+
+	dhd = (dhd_info_t *)(pub->info);
+	if (unlikely(!dhd)) {
+		DHD_ERROR(("%s: dhd is NULL\n", __FUNCTION__));
+		return 0;
+	}
 
 	if (dhd && (dhd->dhd_state & DHD_ATTACH_STATE_WAKELOCKS_INIT)) {
 		DHD_WAKE_SPIN_LOCK(&dhd->wakelock_spinlock, flags);

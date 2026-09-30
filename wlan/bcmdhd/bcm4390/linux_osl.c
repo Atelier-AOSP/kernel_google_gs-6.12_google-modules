@@ -27,7 +27,7 @@
 #include <bcmendian.h>
 #include <linuxver.h>
 #include <bcmdefs.h>
-
+#include <bcmstdlib_s.h>
 #if defined(__ARM_ARCH_7A__) && !defined(DHD_USE_COHERENT_MEM_FOR_RING)
 #include <asm/cacheflush.h>
 #endif /* __ARM_ARCH_7A__ && !DHD_USE_COHERENT_MEM_FOR_RING */
@@ -2329,19 +2329,6 @@ kernel_read_compat(struct file *file, loff_t offset, char *addr, unsigned long c
 }
 #endif /* (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)) */
 
-/* Linux specific multipurpose spinlock API */
-void *
-osl_spin_lock_init(osl_t *osh)
-{
-	/* Adding 4 bytes since the sizeof(spinlock_t) could be 0 */
-	/* if CONFIG_SMP and CONFIG_DEBUG_SPINLOCK are not defined */
-	/* and this results in kernel asserts in internal builds */
-	spinlock_t * lock = MALLOC(osh, sizeof(spinlock_t) + 4);
-	if (lock)
-		spin_lock_init(lock);
-	return ((void *)lock);
-}
-
 void
 osl_spin_lock_deinit(osl_t *osh, void *lock)
 {
@@ -2357,7 +2344,7 @@ osl_spin_lock(void *lock)
 	if (lock) {
 #ifdef DHD_USE_SPIN_LOCK_BH
 		/* Calling spin_lock_bh with both irq and non-irq context will lead to deadlock */
-		ASSERT(!in_irq());
+		ASSERT(!in_irq() && !irqs_disabled());
 		spin_lock_bh((spinlock_t *)lock);
 #else
 		spin_lock_irqsave((spinlock_t *)lock, flags);
@@ -2373,7 +2360,7 @@ osl_spin_unlock(void *lock, unsigned long flags)
 	if (lock) {
 #ifdef DHD_USE_SPIN_LOCK_BH
 		/* Calling spin_lock_bh with both irq and non-irq context will lead to deadlock */
-		ASSERT(!in_irq());
+		ASSERT(!in_irq() && !irqs_disabled());
 		spin_unlock_bh((spinlock_t *)lock);
 #else
 		spin_unlock_irqrestore((spinlock_t *)lock, flags);
@@ -2397,42 +2384,6 @@ osl_spin_unlock_irq(void *lock, unsigned long flags)
 {
 	if (lock)
 		spin_unlock_irqrestore((spinlock_t *)lock, flags);
-}
-
-unsigned long
-osl_spin_lock_bh(void *lock)
-{
-	unsigned long flags = 0;
-
-	if (lock) {
-		/* Calling spin_lock_bh with both irq and non-irq context will lead to deadlock */
-		ASSERT(!in_irq());
-		spin_lock_bh((spinlock_t *)lock);
-	}
-
-	return flags;
-}
-
-void
-osl_spin_unlock_bh(void *lock, unsigned long flags)
-{
-	if (lock) {
-		/* Calling spin_lock_bh with both irq and non-irq context will lead to deadlock */
-		ASSERT(!in_irq());
-		spin_unlock_bh((spinlock_t *)lock);
-	}
-}
-
-void *
-osl_mutex_lock_init(osl_t *osh)
-{
-	struct mutex *mtx = NULL;
-
-	mtx = MALLOCZ(osh, sizeof(*mtx));
-	if (mtx)
-		mutex_init(mtx);
-
-	return mtx;
 }
 
 void

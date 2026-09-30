@@ -74,7 +74,7 @@ struct gcip_iommu_reserve_manager {
 struct gcip_iommu_reserve_region {
 	/* The manager which maintains the reserved regions. */
 	struct gcip_iommu_reserve_manager *mgr;
-	/* The domain wheere the region is reserved from. */
+	/* The domain where the region is reserved from. */
 	struct gcip_iommu_domain *domain;
 	/* The start address of the reserved region. */
 	dma_addr_t base_daddr;

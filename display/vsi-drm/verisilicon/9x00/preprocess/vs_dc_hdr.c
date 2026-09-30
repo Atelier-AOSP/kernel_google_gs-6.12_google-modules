@@ -47,13 +47,13 @@ static bool eotf_check(const struct dc_hw *hw, u8 hw_id, const void *data, u32 s
 		eotf_entry_max = info->max_eotf_size;
 
 		/* check the effectiveness of segment count */
-		if (config->seg_cnt > eotf_seg_max) {
+		if (!config->seg_cnt || config->seg_cnt > eotf_seg_max) {
 			DRM_DEBUG_KMS("%s: Invalid EOTF segment count.\n", __func__);
 			return false;
 		}
 
 		/* check the effectiveness of entry count*/
-		if (config->entry_cnt > eotf_entry_max) {
+		if (!config->entry_cnt || config->entry_cnt > eotf_entry_max) {
 			DRM_DEBUG_KMS("%s: Invalid EOTF entry count.\n", __func__);
 			return false;
 		}
@@ -80,7 +80,7 @@ static bool eotf_config_hw(struct dc_hw *hw, u8 hw_id, bool enable, const void *
 	trace_config_hw_layer_feature_en("EOTF", hw_id, enable);
 	UPDATE_LAYER_CONFIG(hw, hw_id, EOTF, enable);
 
-	if (enable) {
+	if (enable && eotf->seg_cnt && eotf->entry_cnt) {
 		trace_config_hw_layer_feature("EOTF_DATA", hw_id, "seg_cnt:%d entry_cnt:%d",
 					      eotf->seg_cnt, eotf->entry_cnt);
 		trace_hw_layer_feature_data("EOTF_DATA", hw_id, "seg_point",
@@ -175,7 +175,7 @@ static bool oetf_config_hw(struct dc_hw *hw, u8 hw_id, bool enable, const void *
 	trace_config_hw_layer_feature_en("OETF", hw_id, enable);
 	UPDATE_LAYER_CONFIG(hw, hw_id, OETF, enable);
 
-	if (enable) {
+	if (enable && oetf->seg_cnt && oetf->entry_cnt) {
 		trace_config_hw_layer_feature("OETF_DATA", hw_id, "seg_cnt:%d entry_cnt:%d",
 					      oetf->seg_cnt, oetf->entry_cnt);
 		trace_hw_layer_feature_data("OETF_DATA", hw_id, "seg_point",

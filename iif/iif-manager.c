@@ -75,8 +75,8 @@ static void iif_manager_destroy(struct kref *kref)
 /* Validates @ops. Returns true if operators are valid. */
 static bool iif_manager_validate_ops(const struct iif_manager_fence_ops *ops)
 {
-	return ops->sync_unit_name && ops->fence_create && ops->fence_retire && ops->fence_signal &&
-	       ops->add_poll_cb && ops->remove_poll_cb;
+	return ops->sync_unit_name && ops->fence_create && ops->fence_release &&
+	       ops->fence_signal && ops->add_poll_cb && ops->remove_poll_cb;
 }
 
 struct iif_manager *iif_manager_init(const struct device_node *np)
@@ -180,7 +180,7 @@ EXPORT_SYMBOL_GPL(iif_manager_put);
 int iif_manager_register_ops(struct iif_manager *mgr, enum iif_ip_type ip,
 			     const struct iif_manager_ops *ops, void *data)
 {
-	if (!ops || !ops->fence_unblocked || ip >= IIF_IP_NUM)
+	if (!ops || ip >= IIF_IP_NUM)
 		return -EINVAL;
 
 	down_write(&mgr->ops_sema);
@@ -298,10 +298,8 @@ void iif_manager_broadcast_fence_unblocked(struct iif_manager *mgr, struct iif_f
 	down_read(&mgr->ops_sema);
 
 	for_each_waiting_ip(&mgr->fence_table, fence->id, ip, tmp) {
-		if (!mgr->ops[ip] || !mgr->ops[ip]->fence_unblocked) {
-			pr_warn("IP driver hasn't registered fence_unblocked, ip=%d\n", ip);
+		if (!mgr->ops[ip] || !mgr->ops[ip]->fence_unblocked)
 			continue;
-		}
 		mgr->ops[ip]->fence_unblocked(fence, mgr->data[ip]);
 	}
 
@@ -346,3 +344,16 @@ struct iif_fence *iif_manager_get_fence_from_id(struct iif_manager *mgr, int id)
 	return NULL;
 }
 EXPORT_SYMBOL_GPL(iif_manager_get_fence_from_id);
+
+void iif_manager_fence_unblocked(struct iif_manager *mgr, int id)
+{
+	struct iif_fence *fence;
+
+	fence = iif_manager_get_fence_from_id(mgr, id);
+	if (!fence)
+		return;
+
+	iif_fence_unblocked(fence);
+	iif_fence_put_async(fence);
+}
+EXPORT_SYMBOL_GPL(iif_manager_fence_unblocked);

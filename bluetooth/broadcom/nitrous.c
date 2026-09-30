@@ -17,7 +17,7 @@
 #include <linux/property.h>
 #include <linux/rfkill.h>
 #include <linux/rtc.h>
-#include <logbuffer.h>
+#include <misc/logbuffer.h>
 #include <linux/kfifo.h>
 #include <linux/slab.h>
 #include <soc/google/exynos-cpupm.h>
@@ -56,6 +56,7 @@ struct nitrous_bt_lpm {
 	struct gpio_desc *gpio_dev_wake;     /* Host -> Dev WAKE GPIO */
 	struct gpio_desc *gpio_host_wake;    /* Dev -> Host WAKE GPIO */
 	struct gpio_desc *gpio_power;        /* GPIO to control power */
+	struct gpio_desc *gpio_regon_ff;        /* GPIO to control regon ff */
 	struct gpio_desc *gpio_timesync;     /* GPIO for timesync */
 	struct gpio_desc *gpio_ble_dbo;      /* GPIO for dbo */
 	int irq_host_wake;           /* IRQ associated with HOST_WAKE GPIO */
@@ -71,16 +72,19 @@ struct nitrous_bt_lpm {
 	int dbo_state;
 	int dbo_config;
 	bool off_mode_latch;
+	bool regon_state;
 
 	struct device *dev;
 	struct rfkill *rfkill;
 	bool rfkill_blocked;         /* blocked: OFF; not blocked: ON */
 	bool lpm_enabled;
+	bool disable_runtime_suspend;
 	struct nitrous_lpm_proc *proc;
 	struct logbuffer *log;
 	int idle_bt_tx_ip_index;
 	int idle_bt_rx_ip_index;
 	int wakelock_ctrl;
+	int ccc_lock;
 
 	/* Host Wake Logging */
 	struct logbuffer *wakelock_log[NUM_WAKELOCK_LOGS];
@@ -115,6 +119,7 @@ static void nitrous_nl_send_work_func(struct work_struct *work);
 #define PROC_BTWRITE	2
 #define PROC_WAKELOCK	3
 #define PROC_TIMESYNC	4
+#define PROC_CCC_LOCK	5
 #define PROC_DIR	"bluetooth/sleep"
 struct proc_dir_entry *bluetooth_dir, *sleep_dir;
 
@@ -202,6 +207,9 @@ static irqreturn_t nitrous_host_wake_isr(int irq, void *data)
 		pm_stay_awake(lpm->dev);
 		exynos_update_ip_idle_status(lpm->idle_bt_rx_ip_index, STATUS_BUSY);
 
+		/* Automatically trigger Runtime PM Resume (Wakes UART & asserts DEV_WAKE) */
+		pm_runtime_get(lpm->dev);
+
 		/* get timestamp for logging */
 		ktime_get_real_ts64(&ts);
 
@@ -217,6 +225,10 @@ static irqreturn_t nitrous_host_wake_isr(int irq, void *data)
 		exynos_update_ip_idle_status(lpm->idle_bt_rx_ip_index, STATUS_IDLE);
 		/* Release host-wake wakelock */
 		pm_wakeup_dev_event(lpm->dev, lpm->wakelock_ctrl, false);
+
+		/* Allow Runtime PM to autosuspend UART & DEV_WAKE after delay */
+		pm_runtime_mark_last_busy(lpm->dev);
+		pm_runtime_put_autosuspend(lpm->dev);
 
 		/* Get timestamp for logging */
 		ktime_get_real_ts64(&ts);
@@ -434,7 +446,8 @@ static int nitrous_lpm_runtime_enable(struct nitrous_bt_lpm *lpm)
 	}
 
 	device_init_wakeup(lpm->dev, true);
-	pm_runtime_enable(lpm->dev);
+	if (!pm_runtime_enabled(lpm->dev))
+		pm_runtime_enable(lpm->dev);
 	pm_runtime_set_autosuspend_delay(lpm->dev, NITROUS_TX_AUTOSUSPEND_DELAY);
 	pm_runtime_use_autosuspend(lpm->dev);
 
@@ -443,8 +456,13 @@ static int nitrous_lpm_runtime_enable(struct nitrous_bt_lpm *lpm)
 	dev_dbg(lpm->dev, "DEV_WAKE: High - LPM enable");
 	logbuffer_log(lpm->log, "DEV_WAKE: High - LPM enable");
 	pm_runtime_get_sync(lpm->dev);
-	pm_runtime_mark_last_busy(lpm->dev);
-	pm_runtime_put_autosuspend(lpm->dev);
+	if (lpm->disable_runtime_suspend) {
+		dev_info(lpm->dev, "Runtime suspend disabled by DT property\n");
+		logbuffer_log(lpm->log, "Runtime suspend disabled by DT property");
+	} else {
+		pm_runtime_mark_last_busy(lpm->dev);
+		pm_runtime_put_autosuspend(lpm->dev);
+	}
 
 	lpm->lpm_enabled = true;
 
@@ -512,6 +530,10 @@ static int nitrous_proc_show(struct seq_file *m, void *v)
 	case PROC_WAKELOCK:
 		dev_info(lpm->dev, "%s: current rx wakelock time: %d\n", __func__, lpm->wakelock_ctrl);
 		seq_printf(m, "%d\n", lpm->wakelock_ctrl);
+		break;
+	case PROC_CCC_LOCK:
+		dev_info(lpm->dev, "%s: current ccc_lock: %d\n", __func__, lpm->ccc_lock);
+		seq_printf(m, "%d\n", lpm->ccc_lock);
 		break;
 	default:
 		return 0;
@@ -587,6 +609,28 @@ static ssize_t nitrous_proc_write(struct file *file, const char *buf,
 		lpm->wakelock_ctrl = value;
 		dev_info(lpm->dev, "%s: set wakelock_ctrl: %d\n", __func__, value);
 		break;
+	case PROC_CCC_LOCK:
+		rc = kstrtoint(lbuf, 10, &value);
+		if (rc) {
+			dev_err(lpm->dev, "Invalid integer input\n");
+			return -EINVAL;
+		}
+		if (value > 0 && lpm->ccc_lock == 0) {
+			dev_info(lpm->dev, "ccc_lock acquired (%d), PM runtime get sync\n", value);
+			logbuffer_log(lpm->log, "PROC_CCC_LOCK: acquire %d", value);
+			pm_runtime_get_sync(lpm->dev);
+			lpm->ccc_lock = value;
+		} else if (value == 0 && lpm->ccc_lock > 0) {
+			dev_info(lpm->dev, "ccc_lock released (0), PM runtime put autosuspend\n");
+			logbuffer_log(lpm->log, "PROC_CCC_LOCK: release");
+			pm_runtime_mark_last_busy(lpm->dev);
+			pm_runtime_put_autosuspend(lpm->dev);
+			lpm->ccc_lock = 0;
+		} else {
+			dev_info(lpm->dev, "%s: set ccc_lock: %d\n", __func__, value);
+			lpm->ccc_lock = value;
+		}
+		break;
 	default:
 		return 0;
 	}
@@ -611,6 +655,7 @@ static void nitrous_lpm_remove_proc_entries(struct nitrous_bt_lpm *lpm)
 	if (bluetooth_dir == NULL)
 		return;
 	if (sleep_dir) {
+		remove_proc_entry("ccc_lock", sleep_dir);
 		remove_proc_entry("btwrite", sleep_dir);
 		remove_proc_entry("lpm", sleep_dir);
 		remove_proc_entry("btwake", sleep_dir);
@@ -634,7 +679,7 @@ static void toggle_timesync(struct nitrous_bt_lpm *lpm)
 	if (lpm->timesync_state == TIMESYNC_NOT_SUPPORTED)
 		return;
 	rc = devm_request_irq(lpm->dev, lpm->irq_timesync, ntirous_timesync_isr,
-			IRQF_TRIGGER_RISING, "bt_timesync", lpm);
+			IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING, "bt_timesync", lpm);
 	if (unlikely(rc)) {
 		lpm->timesync_state = TIMESYNC_SUPPORTED;
 		dev_logbuffer_logk(lpm->dev, lpm->log, LOGLEVEL_ERR,
@@ -642,6 +687,7 @@ static void toggle_timesync(struct nitrous_bt_lpm *lpm)
 	} else {
 		lpm->timesync_state = TIMESYNC_ENABLED;
 		logbuffer_log(lpm->log, "Request IRQ for bt_timesync GPIO successful");
+		enable_irq_wake(lpm->irq_timesync);
 	}
 }
 
@@ -684,7 +730,8 @@ static int nitrous_netlink_init(struct nitrous_bt_lpm *lpm)
 
 static int nitrous_lpm_init(struct nitrous_bt_lpm *lpm)
 {
-	int rc, proc_size = 4;
+	int rc, proc_size = 5;
+	int idx = 0;
 	unsigned long fifo_size = 0;
 	struct proc_dir_entry *entry;
 	struct nitrous_lpm_proc *data;
@@ -734,59 +781,65 @@ static int nitrous_lpm_init(struct nitrous_bt_lpm *lpm)
 		goto fail;
 	}
 	/* Creating read only proc entries "btwake" showing GPIOs state */
-	data[0].operation = PROC_BTWAKE;
-	data[0].lpm = lpm;
+	data[idx].operation = PROC_BTWAKE;
+	data[idx].lpm = lpm;
 	entry = proc_create_data("btwake", (S_IRUSR | S_IRGRP), sleep_dir,
-				 &nitrous_proc_read_fops, data);
+				 &nitrous_proc_read_fops, &data[idx]);
 	if (entry == NULL) {
 		dev_err(lpm->dev, "Unable to create /proc/%s/btwake entry", PROC_DIR);
 		logbuffer_log(lpm->log, "Unable to create /proc/%s/btwake entry", PROC_DIR);
 		rc = -ENOMEM;
 		goto fail;
 	}
+	idx++;
+
 	/* read/write proc entries "lpm" */
-	data[1].operation = PROC_LPM;
-	data[1].lpm = lpm;
+	data[idx].operation = PROC_LPM;
+	data[idx].lpm = lpm;
 	entry = proc_create_data("lpm", (S_IRUSR | S_IRGRP | S_IWUSR),
-			sleep_dir, &nitrous_proc_readwrite_fops, data + 1);
+			sleep_dir, &nitrous_proc_readwrite_fops, &data[idx]);
 	if (entry == NULL) {
 		dev_err(lpm->dev, "Unable to create /proc/%s/lpm entry", PROC_DIR);
 		logbuffer_log(lpm->log, "Unable to create /proc/%s/lpm entry", PROC_DIR);
 		rc = -ENOMEM;
 		goto fail;
 	}
+	idx++;
+
 	/* read/write proc entries "btwrite" */
-	data[2].operation = PROC_BTWRITE;
-	data[2].lpm = lpm;
+	data[idx].operation = PROC_BTWRITE;
+	data[idx].lpm = lpm;
 	entry = proc_create_data("btwrite", (S_IRUSR | S_IRGRP | S_IWUSR),
-			sleep_dir, &nitrous_proc_readwrite_fops, data + 2);
+			sleep_dir, &nitrous_proc_readwrite_fops, &data[idx]);
 	if (entry == NULL) {
 		dev_err(lpm->dev, "Unable to create /proc/%s/btwrite entry", PROC_DIR);
 		logbuffer_log(lpm->log, "Unable to create /proc/%s/btwrite entry", PROC_DIR);
 		rc = -ENOMEM;
 		goto fail;
 	}
+	idx++;
 
 	if (lpm->wakelock_ctrl) {
 		/* read/write proc entries "wakelock_ctrl" */
-		data[3].operation = PROC_WAKELOCK;
-		data[3].lpm = lpm;
-		entry = proc_create_data("wakelock_ctrl", (S_IRUSR | S_IRGRP | S_IWUSR),
-								 sleep_dir, &nitrous_proc_readwrite_fops, data + 3);
+		data[idx].operation = PROC_WAKELOCK;
+		data[idx].lpm = lpm;
+		entry = proc_create_data("wakelock_ctrl", 0640, sleep_dir,
+					 &nitrous_proc_readwrite_fops, &data[idx]);
 		if (entry == NULL) {
 			dev_err(lpm->dev, "Unable to create /proc/%s/wakelock_ctrl entry", PROC_DIR);
 			logbuffer_log(lpm->log, "Unable to create /proc/%s/wakelock_ctrl entry", PROC_DIR);
 			rc = -ENOMEM;
 			goto fail;
 		}
+		idx++;
 	}
 
 	if (lpm->timesync_state) {
 		/* read/write proc entries "timesync" */
-		data[4].operation = PROC_TIMESYNC;
-		data[4].lpm = lpm;
+		data[idx].operation = PROC_TIMESYNC;
+		data[idx].lpm = lpm;
 		entry = proc_create_data("timesync", (S_IRUSR | S_IRGRP),
-				bluetooth_dir, &nitrous_proc_read_fops, data + 4);
+				bluetooth_dir, &nitrous_proc_read_fops, &data[idx]);
 		if (entry == NULL) {
 			dev_err(lpm->dev, "Unable to create /proc/bluetooth/timesync entry");
 			logbuffer_log(lpm->log, "Unable to create /proc/bluetooth/timesync entry");
@@ -794,7 +847,24 @@ static int nitrous_lpm_init(struct nitrous_bt_lpm *lpm)
 			goto fail;
 		}
 		toggle_timesync(lpm);
+		idx++;
 	}
+
+	/* read/write proc entries "ccc_lock" */
+	data[idx].operation = PROC_CCC_LOCK;
+	data[idx].lpm = lpm;
+	entry = proc_create_data("ccc_lock", 0640, sleep_dir,
+				 &nitrous_proc_readwrite_fops, &data[idx]);
+	if (entry == NULL) {
+		dev_err(lpm->dev, "Unable to create /proc/%s/ccc_lock entry",
+			PROC_DIR);
+		logbuffer_log(lpm->log,
+			      "Unable to create /proc/%s/ccc_lock entry",
+			      PROC_DIR);
+		rc = -ENOMEM;
+		goto fail;
+	}
+	idx++;
 
 	return 0;
 
@@ -829,6 +899,31 @@ static void toggle_dbo_ff(struct nitrous_bt_lpm *lpm)
 			gpiod_set_value_cansleep(lpm->gpio_ble_dbo, false);
 		}
 	}
+}
+
+/*
+ * Toggle AOSS_AMB_SPI2_CSn for Flip-Flop design
+ */
+static void toggle_regon_ff(struct nitrous_bt_lpm *lpm)
+{
+	if (lpm->regon_state) {
+		udelay(2);
+		gpiod_set_value_cansleep(lpm->gpio_regon_ff, false);
+		udelay(1);
+		gpiod_set_value_cansleep(lpm->gpio_regon_ff, true);
+		udelay(1);
+		gpiod_set_value_cansleep(lpm->gpio_regon_ff, false);
+	}
+}
+
+/*
+ * Helper to toggle the Flip-Flop control GPIOs (DBO and REGON)
+ */
+static void nitrous_toggle_ff_gpios(struct nitrous_bt_lpm *lpm)
+{
+	toggle_dbo_ff(lpm);
+	// Fix: Bluetooth stuck power issue.
+	toggle_regon_ff(lpm);
 }
 
 /*
@@ -874,13 +969,13 @@ static int nitrous_rfkill_set_power(void *data, bool blocked)
 		logbuffer_log(lpm->log, "Power up BT chip %ptTt", &ts);
 		dev_dbg(lpm->dev, "REG_ON: Low");
 		gpiod_set_value_cansleep(lpm->gpio_power, false);
-		toggle_dbo_ff(lpm);
+		nitrous_toggle_ff_gpios(lpm);
 		msleep(30);
 		exynos_update_ip_idle_status(lpm->idle_bt_tx_ip_index, STATUS_BUSY);
 		exynos_update_ip_idle_status(lpm->idle_bt_rx_ip_index, STATUS_BUSY);
 		dev_dbg(lpm->dev, "REG_ON: High");
 		gpiod_set_value_cansleep(lpm->gpio_power, true);
-		toggle_dbo_ff(lpm);
+		nitrous_toggle_ff_gpios(lpm);
 		/* Set DEV_WAKE to High as part of the power sequence */
 		dev_dbg(lpm->dev, "DEV_WAKE: High - Power sequence");
 		gpiod_set_value_cansleep(lpm->gpio_dev_wake, true);
@@ -893,7 +988,7 @@ static int nitrous_rfkill_set_power(void *data, bool blocked)
 		logbuffer_log(lpm->log, "Power down BT chip %ptTt", &ts);
 		dev_dbg(lpm->dev, "REG_ON: Low");
 		gpiod_set_value_cansleep(lpm->gpio_power, false);
-		toggle_dbo_ff(lpm);
+		nitrous_toggle_ff_gpios(lpm);
 		exynos_update_ip_idle_status(lpm->idle_bt_tx_ip_index, STATUS_IDLE);
 		exynos_update_ip_idle_status(lpm->idle_bt_rx_ip_index, STATUS_IDLE);
 	}
@@ -1006,6 +1101,16 @@ static int nitrous_probe(struct platform_device *pdev)
 	}
 	dev_dbg(lpm->dev, "DBO support: %x", lpm->dbo_state);
 
+	lpm->regon_state = device_property_read_bool(lpm->dev, "bt-regon-ff");
+	lpm->disable_runtime_suspend = device_property_read_bool(lpm->dev,
+								  "bt-disable-runtime-suspend");
+
+	lpm->gpio_regon_ff = devm_gpiod_get_optional(lpm->dev, "regon-ff", GPIOD_OUT_LOW);
+	if (IS_ERR(lpm->gpio_regon_ff))
+		dev_warn(lpm->dev, "Can't get regon GPIO descriptor\n");
+
+	dev_dbg(lpm->dev, "REGON support: %x", lpm->regon_state);
+
 	lpm->off_mode_latch = device_property_read_bool(lpm->dev, "off-mode-latch");
 
 	if (!of_property_read_u32(pdev->dev.of_node, "goog,wakelock-ctrl",
@@ -1064,6 +1169,13 @@ static int nitrous_probe(struct platform_device *pdev)
 
 	lpm->dbo_config = DBO_NOT_CONFIGURED;
 
+	pm_runtime_enable(dev);
+	if (lpm->disable_runtime_suspend) {
+		dev_info(dev, "Runtime suspend disabled by DT property\n");
+		logbuffer_log(lpm->log, "Runtime suspend disabled by DT property");
+		pm_runtime_get_sync(dev);
+	}
+
 	logbuffer_log(lpm->log, "probe: successful");
 
 	return rc;
@@ -1084,13 +1196,13 @@ err_lpm_init:
 	return rc;
 }
 
-static int nitrous_remove(struct platform_device *pdev)
+static void nitrous_remove(struct platform_device *pdev)
 {
 	struct nitrous_bt_lpm *lpm = platform_get_drvdata(pdev);
 	int i;
 
 	if (!lpm) {
-		return -EINVAL;
+		return;
 	}
 
 	logbuffer_log(lpm->log, "removing");
@@ -1106,8 +1218,6 @@ static int nitrous_remove(struct platform_device *pdev)
 	}
 
 	devm_kfree(&pdev->dev, lpm);
-
-	return 0;
 }
 
 static int nitrous_suspend_device(struct device *dev)
@@ -1135,6 +1245,9 @@ static int nitrous_resume_device(struct device *dev)
 	logbuffer_log(lpm->log, "resume_device from %s",
 		(lpm->is_suspended ? "asleep" : "awake"));
 
+	if (!IS_ERR_OR_NULL(lpm->pinctrl_default_state))
+		pinctrl_select_state(lpm->pinctrls, lpm->pinctrl_default_state);
+
 	exynos_update_ip_idle_status(lpm->idle_bt_tx_ip_index, STATUS_BUSY);
 	nitrous_wake_controller(lpm, true);
 	lpm->is_suspended = false;
@@ -1158,6 +1271,8 @@ static int nitrous_suspend(struct device *dev)
 		pm_runtime_force_suspend(lpm->dev);
 		logbuffer_log(lpm->log, "pm_runtime_force_suspend");
 		enable_irq_wake(lpm->irq_host_wake);
+		if (lpm->timesync_state == TIMESYNC_ENABLED && lpm->irq_timesync > 0)
+			enable_irq_wake(lpm->irq_timesync);
 		dev_dbg(lpm->dev, "Host wake IRQ enabled\n");
 		logbuffer_log(lpm->log, "Host wake IRQ enabled");
 	}
@@ -1179,6 +1294,8 @@ static int nitrous_resume(struct device *dev)
 
 	if (device_may_wakeup(dev) && lpm->lpm_enabled) {
 		disable_irq_wake(lpm->irq_host_wake);
+		if (lpm->timesync_state == TIMESYNC_ENABLED && lpm->irq_timesync > 0)
+			disable_irq_wake(lpm->irq_timesync);
 		dev_dbg(lpm->dev, "Host wake IRQ disabled\n");
 		logbuffer_log(lpm->log, "Host wake IRQ disabled");
 		pm_runtime_force_resume(lpm->dev);

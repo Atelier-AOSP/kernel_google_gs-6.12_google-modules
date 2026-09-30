@@ -9,15 +9,19 @@
 #include <linux/vmalloc.h>
 
 #include <drm/drm_atomic.h>
+#include <drm/drm_bridge.h>
+#include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
+#include <drm/drm_encoder.h>
 #include <drm/drm_crtc_helper.h>
 #include <drm/drm_debugfs.h>
 #include <drm/drm_drv.h>
-#include <drm/drm_fbdev_generic.h>
+#include <drm/drm_fbdev_ttm.h>
 #include <drm/drm_fb_helper.h>
 #include <drm/drm_file.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_ioctl.h>
+#include <drm/drm_managed.h>
 #include <drm/drm_of.h>
 #include <drm/drm_prime.h>
 #include <drm/drm_print.h>
@@ -32,8 +36,11 @@
 #include "vs_drm_atomic.h"
 #include "vs_drm_state_record.h"
 #include "vs_drv.h"
+#include "vs_sscd.h"
 #include "vs_gem.h"
 #include "vs_simple_enc.h"
+#include "vs_task_fence.h"
+#include "vs_trace.h"
 
 #define DRV_NAME "vs-drm"
 #define DRV_DESC "VeriSilicon DRM driver"
@@ -53,6 +60,7 @@ static const struct file_operations fops = {
 	.poll = drm_poll,
 	.read = drm_read,
 	.mmap = vs_gem_mmap,
+	.fop_flags = FOP_UNSIGNED_OFFSET,
 };
 
 static const struct drm_ioctl_desc vs_ioctls[] = {
@@ -63,18 +71,27 @@ static const struct drm_ioctl_desc vs_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(VS_GET_HW_CAP, vs_get_hw_cap_ioctl, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(VS_GET_HIST_BINS, vs_get_hist_bins_query_ioctl, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(VS_GET_LTM_HIST, vs_get_ltm_hist_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(VS_GET_WB_FRM_DONE, vs_get_wb_frm_done_ioctl, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(VS_TASK_FENCE, vs_task_fence_ioctl, DRM_MASTER),
 };
 
-static void vs_drm_lastclose(struct drm_device *dev)
+static void vs_drm_postclose(struct drm_device *drm_dev, struct drm_file *file_priv)
 {
-	drm_atomic_helper_shutdown(dev);
-	drm_mode_config_reset(dev);
+	/*
+	 * postclose is called each time a driver fd is released. If open_count
+	 * is 1, it means this was the last file open on the device, and we
+	 * should perform a full shutdown. Multiple applications (e.g.,
+	 * modetest), not just the single master, can have the DRM device open.
+	 */
+	if (atomic_read(&drm_dev->open_count) == 1) {
+		drm_atomic_helper_shutdown(drm_dev);
+		vs_dc_sw_reset(drm_dev);
+	}
 }
 
 static struct drm_driver vs_drm_driver = {
 	.driver_features = DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_GEM,
-	.lastclose = vs_drm_lastclose,
+	.postclose = vs_drm_postclose,
 	.gem_prime_import = vs_gem_prime_import,
 	.gem_prime_import_sg_table = vs_gem_prime_import_sg_table,
 	.dumb_create = vs_gem_dumb_create,
@@ -141,7 +158,6 @@ void vs_drm_update_alignment(struct drm_device *drm_dev, unsigned int pitch_alig
 static const struct drm_mode_config_funcs vs_mode_config_funcs = {
 	.fb_create = vs_fb_create,
 	.get_format_info = vs_get_format_info,
-	.output_poll_changed = drm_fb_helper_output_poll_changed,
 	.atomic_check = vs_drm_atomic_check,
 	.atomic_commit = vs_drm_atomic_commit,
 };
@@ -274,11 +290,54 @@ static int drm_debugfs_add_custom_entries(struct drm_device *drm_dev)
 
 #endif /* CONFIG_DEBUG_FS */
 
+static void vs_drm_update_wb_connectors_mask(struct drm_device *drm_dev)
+{
+	struct vs_drm_private *priv = drm_dev->dev_private;
+	struct drm_connector *connector;
+	struct drm_connector_list_iter conn_iter;
+
+	priv->wb_connectors_mask = 0;
+	drm_connector_list_iter_begin(drm_dev, &conn_iter);
+	drm_for_each_connector_iter(connector, &conn_iter) {
+		if (connector->connector_type == DRM_MODE_CONNECTOR_WRITEBACK)
+			priv->wb_connectors_mask |= drm_connector_mask(connector);
+	}
+	drm_connector_list_iter_end(&conn_iter);
+}
+
 /* platfrom driver */
+
+static struct drm_private_state *vs_drm_private_state_duplicate(struct drm_private_obj *obj)
+{
+	struct vs_drm_private_state *state = to_vs_drm_private_state(obj->state);
+	struct vs_drm_private_state *priv_state;
+
+	priv_state = kmemdup(state, sizeof(*priv_state), GFP_KERNEL);
+	if (!priv_state)
+		return NULL;
+
+	__drm_atomic_helper_private_obj_duplicate_state(obj, &priv_state->base);
+	return &priv_state->base;
+}
+
+static void vs_drm_private_state_destroy(struct drm_private_obj *obj,
+					 struct drm_private_state *state)
+{
+	struct vs_drm_private_state *priv_state = to_vs_drm_private_state(state);
+
+	kfree(priv_state);
+}
+
+static const struct drm_private_state_funcs vs_drm_private_state_funcs = {
+	.atomic_duplicate_state = vs_drm_private_state_duplicate,
+	.atomic_destroy_state = vs_drm_private_state_destroy,
+};
+
 static int vs_drm_bind(struct device *dev)
 {
 	struct drm_device *drm_dev;
 	struct vs_drm_private *priv;
+	struct vs_drm_private_state *priv_state;
 	int ret;
 
 	drm_dev = drm_dev_alloc(&vs_drm_driver, dev);
@@ -287,7 +346,7 @@ static int vs_drm_bind(struct device *dev)
 
 	dev_set_drvdata(dev, drm_dev);
 
-	priv = devm_kzalloc(drm_dev->dev, sizeof(struct vs_drm_private), GFP_KERNEL);
+	priv = drmm_kzalloc(drm_dev, sizeof(struct vs_drm_private), GFP_KERNEL);
 	if (!priv) {
 		ret = -ENOMEM;
 		goto err_put_dev;
@@ -296,15 +355,32 @@ static int vs_drm_bind(struct device *dev)
 	priv->pitch_alignment = 64;
 	priv->addr_alignment = 128;
 	priv->dma_dev = drm_dev->dev;
+	priv->dsi_coredump_funcs.trigger_coredump = trigger_coredump;
 
 	drm_dev->dev_private = priv;
 
-	drm_mode_config_init(drm_dev);
+	ret = vs_init_trace(dev);
+	if (ret)
+		dev_err(dev, "failed to enable traces\n");
+
+	ret = drmm_mode_config_init(drm_dev);
+	if (ret)
+		goto err_put_dev;
+
+	priv_state = kzalloc(sizeof(*priv_state), GFP_KERNEL);
+	if (!priv_state) {
+		ret = -ENOMEM;
+		goto err_put_dev;
+	}
+	drm_atomic_private_obj_init(drm_dev, &priv->private_state_obj, &priv_state->base,
+				    &vs_drm_private_state_funcs);
 
 	/* Now try and bind all our sub-components */
 	ret = component_bind_all(dev, drm_dev);
 	if (ret)
-		goto err_mode;
+		goto err_priv_state;
+
+	vs_drm_update_wb_connectors_mask(drm_dev);
 
 	vs_mode_config_init(drm_dev);
 
@@ -329,7 +405,7 @@ static int vs_drm_bind(struct device *dev)
 	drm_debugfs_add_custom_entries(drm_dev);
 #endif
 
-	drm_fbdev_generic_setup(drm_dev, 32);
+	drm_fbdev_ttm_setup(drm_dev, 32);
 
 	return 0;
 
@@ -339,18 +415,21 @@ err_helper:
 	drm_kms_helper_poll_fini(drm_dev);
 err_bind:
 	component_unbind_all(drm_dev->dev, drm_dev);
-err_mode:
-	drm_mode_config_cleanup(drm_dev);
+err_priv_state:
+	drm_atomic_private_obj_fini(&priv->private_state_obj);
 err_put_dev:
-	drm_dev->dev_private = NULL;
 	dev_set_drvdata(dev, NULL);
 	drm_dev_put(drm_dev);
+
 	return ret;
 }
 
 static void vs_drm_unbind(struct device *dev)
 {
 	struct drm_device *drm_dev = dev_get_drvdata(dev);
+	struct vs_drm_private *priv = drm_dev->dev_private;
+
+	drm_atomic_helper_shutdown(drm_dev);
 
 	drm_dev_unregister(drm_dev);
 
@@ -360,9 +439,8 @@ static void vs_drm_unbind(struct device *dev)
 
 	component_unbind_all(drm_dev->dev, drm_dev);
 
-	drm_mode_config_cleanup(drm_dev);
+	drm_atomic_private_obj_fini(&priv->private_state_obj);
 
-	drm_dev->dev_private = NULL;
 	dev_set_drvdata(dev, NULL);
 	drm_dev_put(drm_dev);
 }
@@ -385,8 +463,7 @@ static struct platform_driver *drm_sub_drivers[] = {
 	/* put display control driver at start */
 	&dc_platform_driver,
 	&dc_be_platform_driver,
-	&dc_fe0_platform_driver,
-	&dc_fe1_platform_driver,
+	&dc_fe_platform_driver,
 	&dc_wb_platform_driver,
 
 /* bridge */
@@ -403,11 +480,6 @@ static struct platform_driver *drm_sub_drivers[] = {
 
 #define NUM_DRM_DRIVERS (sizeof(drm_sub_drivers) / sizeof(struct platform_driver *))
 
-static int compare_dev(struct device *dev, void *data)
-{
-	return dev == (struct device *)data;
-}
-
 static struct component_match *vs_drm_match_add(struct device *dev)
 {
 	struct component_match *match = NULL;
@@ -415,15 +487,14 @@ static struct component_match *vs_drm_match_add(struct device *dev)
 
 	for (i = 0; i < NUM_DRM_DRIVERS; ++i) {
 		struct platform_driver *drv = drm_sub_drivers[i];
-		struct device *p = NULL, *d;
+		struct device_node *np;
 
-		while ((d = platform_find_device_by_driver(p, &drv->driver))) {
-			put_device(p);
+		for_each_matching_node(np, drv->driver.of_match_table) {
+			if (!of_device_is_available(np))
+				continue;
 
-			component_match_add(dev, &match, compare_dev, d);
-			p = d;
+			component_match_add(dev, &match, component_compare_of, np);
 		}
-		put_device(p);
 	}
 
 	return match ?: ERR_PTR(-ENODEV);
@@ -496,20 +567,9 @@ static int vs_drm_platform_probe(struct platform_device *pdev)
 	return component_master_add_with_match(dev, &vs_drm_ops, match);
 }
 
-static int vs_drm_platform_remove(struct platform_device *pdev)
+static void vs_drm_platform_remove(struct platform_device *pdev)
 {
 	component_master_del(&pdev->dev, &vs_drm_ops);
-	return 0;
-}
-
-static void vs_drm_platform_shutdown(struct platform_device *pdev)
-{
-	struct drm_device *drm = platform_get_drvdata(pdev);
-
-	if (!drm)
-		return;
-
-	drm_atomic_helper_shutdown(drm);
 }
 
 #if IS_ENABLED(CONFIG_PM_SLEEP)
@@ -647,6 +707,16 @@ static const struct of_device_id vs_drm_dt_ids[] = {
 
 MODULE_DEVICE_TABLE(of, vs_drm_dt_ids);
 
+static void vs_drm_platform_shutdown(struct platform_device *pdev)
+{
+	struct drm_device *drm = platform_get_drvdata(pdev);
+
+	if (!drm)
+		return;
+
+	drm_atomic_helper_shutdown(drm);
+}
+
 static struct platform_driver vs_drm_platform_driver = {
 	.probe = vs_drm_platform_probe,
 	.remove = vs_drm_platform_remove,
@@ -658,6 +728,7 @@ static struct platform_driver vs_drm_platform_driver = {
 #if IS_ENABLED(CONFIG_PM_SLEEP)
 		.pm = &vs_drm_pm_ops,
 #endif
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
 

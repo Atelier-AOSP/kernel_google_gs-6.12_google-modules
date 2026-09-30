@@ -178,11 +178,11 @@ static bool eotf_check(const struct dc_hw *hw, u8 hw_id, const void *data, u32 s
 
 	if (!lut)
 		return true;
-	if (lut->seg_cnt > max_seg) {
-		dev_err(hw->dev, "%s: Invalid entry count.\n", __func__);
+	if (!lut->seg_cnt || lut->seg_cnt > max_seg) {
+		dev_err(hw->dev, "%s: Invalid segment count.\n", __func__);
 		return false;
 	}
-	if (lut->entry_cnt > max_entry) {
+	if (!lut->entry_cnt || lut->entry_cnt > max_entry) {
 		dev_err(hw->dev, "%s: Invalid entry count.\n", __func__);
 		return false;
 	}
@@ -207,7 +207,7 @@ static bool eotf_config_hw(struct dc_hw *hw, u8 hw_id, bool enable, const void *
 		VS_SET_PANEL23_FIELD(DCREG_SH_PANEL, hw_id, BLEND_EOTF_DATA_Address);
 
 	UPDATE_BLEND23_CONFIG(hw, hw_id, EOTF, enable);
-	if (enable) {
+	if (enable && lut->seg_cnt && lut->entry_cnt) {
 		dc_write(hw, reg_seg_cnt, lut->seg_cnt - 1);
 		dc_write_u32_blob(hw, reg_seg_pnt, lut->seg_point, lut->seg_cnt - 1);
 		dc_write_u32_blob(hw, reg_seg_step, lut->seg_step, lut->seg_cnt);
@@ -265,11 +265,11 @@ static bool oetf_check(const struct dc_hw *hw, u8 hw_id, const void *data, u32 s
 	if (!lut)
 		return true;
 
-	if (lut->seg_cnt > max_seg) {
-		dev_err(hw->dev, "%s: Invalid entry count.\n", __func__);
+	if (!lut->seg_cnt || lut->seg_cnt > max_seg) {
+		dev_err(hw->dev, "%s: Invalid segment count.\n", __func__);
 		return false;
 	}
-	if (lut->entry_cnt > max_entry) {
+	if (!lut->entry_cnt || lut->entry_cnt > max_entry) {
 		dev_err(hw->dev, "%s: Invalid entry count.\n", __func__);
 		return false;
 	}
@@ -310,7 +310,7 @@ static bool oetf_config_hw(struct dc_hw *hw, u8 hw_id, bool enable, const void *
 	} else {
 		UPDATE_BLEND_CONFIG(hw, hw_id, OETF, enable);
 	}
-	if (enable) {
+	if (enable && lut->seg_cnt && lut->entry_cnt) {
 		dc_write(hw, reg_seg_cnt, lut->seg_cnt - 1);
 		dc_write_u32_blob(hw, reg_seg_pnt, lut->seg_point, lut->seg_cnt - 1);
 		dc_write_u32_blob(hw, reg_seg_step, lut->seg_step, lut->seg_cnt);

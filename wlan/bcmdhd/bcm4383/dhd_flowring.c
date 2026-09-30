@@ -72,6 +72,70 @@ const uint8 prio2tid[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
 
 uint flowring_bkp_qsize = FLOW_RING_BKP_QUEUE_SIZE;
 
+#ifdef DHD_ART
+#define DOT11_HDR_A1_OFFSET         4
+#define DOT11_HDR_A2_OFFSET         10
+#define DOT11_HDR_A3_OFFSET         16
+#define RADIOTAP_MIN_HDR_LEN        8
+
+static INLINE bool
+dhd_art_get_dot11_addrs(const uint8 *frame, uint16 frame_len,
+	const uint8 **sa, const uint8 **da)
+{
+	uint16 fc;
+	uint8 fc_type;
+
+	if ((frame == NULL) || (sa == NULL) || (da == NULL) ||
+			(frame_len < DOT11_A3_HDR_LEN)) {
+		return FALSE;
+	}
+
+	fc = ((uint16)frame[0]) | (((uint16)frame[1]) << 8);
+	if ((fc & FC_PVER_MASK) != 0) {
+		return FALSE;
+	}
+	fc_type = (uint8)((fc & FC_TYPE_MASK) >> FC_TYPE_SHIFT);
+	if (fc_type > FC_TYPE_DATA) {
+		return FALSE;
+	}
+
+	if (fc_type == FC_TYPE_CTL) {
+		return FALSE;
+	}
+
+	*sa = frame + DOT11_HDR_A2_OFFSET;
+	if ((fc_type == FC_TYPE_DATA) && (fc & FC_TODS)) {
+		*da = frame + DOT11_HDR_A3_OFFSET;
+	} else {
+		*da = frame + DOT11_HDR_A1_OFFSET;
+	}
+
+	return TRUE;
+}
+
+static INLINE bool
+dhd_art_get_pkt_addrs(const uint8 *pkt, uint16 pkt_len,
+	const uint8 **sa, const uint8 **da)
+{
+	uint16 rtap_len;
+
+	if ((pkt == NULL) || (sa == NULL) || (da == NULL)) {
+		return FALSE;
+	}
+
+	if (pkt_len >= 4) {
+		rtap_len = ((uint16)pkt[2]) | (((uint16)pkt[3]) << 8);
+		if ((pkt[0] == 0) && (rtap_len >= RADIOTAP_MIN_HDR_LEN) && (rtap_len < pkt_len) &&
+			dhd_art_get_dot11_addrs(pkt + rtap_len,
+				(uint16)(pkt_len - rtap_len), sa, da)) {
+			return TRUE;
+		}
+	}
+
+	return dhd_art_get_dot11_addrs(pkt, pkt_len, sa, da);
+}
+#endif /* DHD_ART */
+
 /** Queue overflow throttle. Return value: TRUE if throttle needs to be applied */
 static INLINE int
 dhd_flow_queue_throttle(flow_queue_t *queue)
@@ -1174,7 +1238,12 @@ int
 BCMFASTPATH(dhd_flowid_update)(dhd_pub_t *dhdp, uint8 ifindex, uint8 prio, void *pktbuf)
 {
 	uint8 *pktdata = (uint8 *)PKTDATA(dhdp->osh, pktbuf);
+#ifdef DHD_ART
+	uint16 pktlen = (uint16)PKTLEN(dhdp->osh, pktbuf);
+#endif /* DHD_ART */
 	struct ether_header *eh = (struct ether_header *)pktdata;
+	uint8 *flow_sa = (uint8 *)eh->ether_shost;
+	uint8 *flow_da = (uint8 *)eh->ether_dhost;
 	uint16 flowid = FLOWID_INVALID;		/* start with invalid flowid */
 #if defined(DHD_MESH)
 	flow_ring_node_t *ring_node;
@@ -1188,6 +1257,18 @@ BCMFASTPATH(dhd_flowid_update)(dhd_pub_t *dhdp, uint8 ifindex, uint8 prio, void 
 	if (ifindex >= DHD_MAX_IFS) {
 		return BCME_BADARG;
 	}
+
+#ifdef DHD_ART
+	if (DHD_IF_ROLE_ART(dhdp, ifindex)) {
+		const uint8 *art_sa = NULL;
+		const uint8 *art_da = NULL;
+
+		if (dhd_art_get_pkt_addrs(pktdata, pktlen, &art_sa, &art_da)) {
+			flow_sa = (uint8 *)art_sa;
+			flow_da = (uint8 *)art_da;
+		}
+	}
+#endif /* DHD_ART */
 
 	if (!dhdp->flowid_allocator) {
 		DHD_ERROR(("%s: Flow ring not intited yet  \n", __FUNCTION__));
@@ -1270,8 +1351,8 @@ done:
 	if (flowid == FLOWID_INVALID)
 #endif /* defined(DHD_MESH) */
 	{
-		if (dhd_flowid_lookup(dhdp, ifindex, prio, (char *)eh->ether_shost,
-			(char *)eh->ether_dhost, &flowid) != BCME_OK) {
+		if (dhd_flowid_lookup(dhdp, ifindex, prio, (char *)flow_sa,
+			(char *)flow_da, &flowid) != BCME_OK) {
 			return BCME_ERROR;
 		}
 	}

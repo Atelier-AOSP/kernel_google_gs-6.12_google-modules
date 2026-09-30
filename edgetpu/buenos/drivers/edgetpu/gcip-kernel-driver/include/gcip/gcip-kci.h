@@ -93,7 +93,9 @@ enum gcip_kci_code {
 	GCIP_KCI_CODE_DEBUG_RESET = 26,
 	GCIP_KCI_CODE_DEBUG_INIT = 27,
 	GCIP_KCI_CODE_LOG_STATE_INFO = 28,
-	GCIP_KCI_CODE_MAP_HWTRACE_BUFFER = 29,
+	/* unused = 29, */
+	GCIP_KCI_CODE_CORESIGHT_REMOTE_CMD = 30,
+	GCIP_KCI_CODE_LIGHTWEIGHT_DEBUG_DUMP = 31,
 
 	GCIP_KCI_CODE_RKCI_ACK = 256,
 };
@@ -115,6 +117,7 @@ enum gcip_reverse_kci_code {
 	GCIP_RKCI_JOB_LOCKUP,
 	GCIP_RKCI_DEBUG_ASYNC_RESP,
 	GCIP_RKCI_CLIENT_INACTIVITY_TIMEOUT,
+	GCIP_RKCI_NOTIFY_EXECUTING_USER_COMMAND,
 
 	/* TODO(b/433387269): Deprecated following fields once firmware adopt the new ones. */
 	GCIP_RKCI_GENERIC_CODE_FIRST = 0x8000,
@@ -367,11 +370,6 @@ static inline struct gcip_kci_response_element *gcip_kci_get_resp_queue(struct g
 static inline u64 gcip_kci_get_queue_wrap_bit(struct gcip_kci *kci)
 {
 	return gcip_mailbox_get_queue_wrap_bit(&kci->mailbox);
-}
-
-static inline struct list_head *gcip_kci_get_wait_list(struct gcip_kci *kci)
-{
-	return gcip_mailbox_get_wait_list(&kci->mailbox);
 }
 
 static inline u32 gcip_kci_get_timeout(struct gcip_kci *kci)

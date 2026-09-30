@@ -301,6 +301,12 @@ typedef uint32 ratespec_t;
 #define WL_SCANFLAGS_EXT_NOMLOFOLLOWUP			0x2U	/* No 2G or 5G band active
 								 * scan due to RNR
 								 */
+#define WL_SCANFLAGS_EXT_USE_HOST_MAC			0x4U	/* Use host-supplied MAC address for
+								 * LISTEN state AMT programming.
+								 * Valid only when
+								 * WL_SCANFLAGS_LISTEN is also set
+								 * in scan_type
+								 */
 
 /* BIT MASK for 6G_SCAN_TYPE  */
 #define WL_SCAN_SSIDFLAGS_SHORT_SSID		0x01U /* include short ssid */
@@ -575,6 +581,9 @@ typedef uint32 ratespec_t;
 #define FIPS_ENABLED	0x0080
 #endif /* WLFIPS */
 
+#ifdef BCMWAPI_WPI
+#define SMS4_ENABLED		0x0100
+#endif /* BCMWAPI_WPI */
 
 /* wsec macros for operating on the above definitions */
 #ifdef WLWSEC
@@ -599,6 +608,11 @@ typedef uint32 ratespec_t;
 #define WSEC_CKIP_MIC_ENABLED(wsec)	((wsec) & CKIP_MIC_ENABLED)
 #define WSEC_CKIP_ENABLED(wsec)	((wsec) & (CKIP_KP_ENABLED|CKIP_MIC_ENABLED))
 
+#ifdef BCMWAPI_WPI
+#define WSEC_ENABLED(wsec) \
+	((wsec) & (WEP_ENABLED | TKIP_ENABLED | AES_ENABLED | CKIP_KP_ENABLED |	\
+	  CKIP_MIC_ENABLED | SMS4_ENABLED))
+#endif /* BCMWAPI_WPI */
 
 #ifndef BCMWAPI_WPI /* BCMWAPI_WPI */
 #define WSEC_ENABLED(wsec) \
@@ -607,6 +621,9 @@ typedef uint32 ratespec_t;
 #endif /* BCMWAPI_WPI */
 #else /* defined BCMCCX */
 
+#ifdef BCMWAPI_WPI
+#define WSEC_ENABLED(wsec)	((wsec) & (WEP_ENABLED | TKIP_ENABLED | AES_ENABLED | SMS4_ENABLED))
+#endif /* BCMWAPI_WPI */
 
 #ifndef BCMWAPI_WPI /* BCMWAPI_WPI */
 #define WSEC_ENABLED(wsec)	((wsec) & (WEP_ENABLED | TKIP_ENABLED | AES_ENABLED))
@@ -618,6 +635,9 @@ typedef uint32 ratespec_t;
 
 #define WSEC_SES_OW_ENABLED(wsec)	((wsec) & SES_OW_ENABLED)
 
+#ifdef BCMWAPI_WAI
+#define WSEC_SMS4_ENABLED(wsec)	((wsec) & SMS4_ENABLED)
+#endif /* BCMWAPI_WAI */
 
 /* Following macros are not used any more. Just kept here to
  * avoid build issue in BISON/CARIBOU branch
@@ -670,7 +690,7 @@ typedef uint32 ratespec_t;
 
 #ifdef MACOSX
 /* Macos limits ioctl maxlen for TX to 1864 and for RX to 2004 */
-#define WLC_IOCTL_MAXLEN            2000    /* "max" length ioctl buffer */
+#define WLC_IOCTL_MAXLEN            2000u    /* "max" length ioctl buffer */
 #else
 #define WLC_IOCTL_MAXLEN            8192u   /* "max" length ioctl buffer */
 #endif /* MACOSX */
@@ -2338,7 +2358,8 @@ typedef uint32 ratespec_t;
 #define WL_CHAN_CC_INDOOR_EXT		(1u << 0u)	/* To extend sta indoor chan to P2P role */
 #define WL_CHAN_CC_DFS_EXT		(1u << 1u)	/* To extend sta DFS chan to P2P role */
 #define WL_CHAN_CC_AWARE_DFS_EXT	(1u << 2u)	/* To extend sta DFS chan to NAN role */
-#define WL_CHAN_CC_POLICY_MASK		0x7u		/* Supported chan concurrency policy mask */
+#define WL_CHAN_CC_AWARE_INDOOR_EXT	(1u << 3u)	/* To extend sta INDOOR chan to NAN role */
+#define WL_CHAN_CC_POLICY_MASK		0x15u		/* Supported chan concurrency policy mask */
 
 #ifdef EXT_STA
 #define IHV_OID_BCM 0x00181000	/* based on BRCM_OUI value */
@@ -2399,12 +2420,6 @@ typedef uint32 ratespec_t;
 #define WL_DFRTS_LOGIC_OFF	0	/* Feature is disabled */
 #define WL_DFRTS_LOGIC_OR	1	/* OR all non-zero threshold conditions */
 #define WL_DFRTS_LOGIC_AND	2	/* AND all non-zero threshold conditions */
-
-/* Definitions for Reliable Multicast */
-#define WL_RELMCAST_MAX_CLIENT		32
-#define WL_RELMCAST_FLAG_INBLACKLIST	1
-#define WL_RELMCAST_FLAG_ACTIVEACKER	2
-#define WL_RELMCAST_FLAG_RELMCAST	4
 
 /* structures for proximity detection device role */
 #define WL_PROXD_MODE_DISABLE	0
@@ -2673,6 +2688,7 @@ enum {
 	WL_REINIT_RC_RX_HW_ERR		  = 60, /* Rx HW error */
 	WL_REINIT_RC_URB_LEN_ERROR	  = 61, /* URB LEN error */
 	WL_REINIT_RC_PHY_BAD_ERROR	  = 62, /* PHY badness detected */
+	WL_REINIT_RC_DYNSAR_ERROR	  = 63, /* Error detected in dynsar */
 	WL_REINIT_RC_SUPPORTED_LAST	/* Use for app ONLY, DONOT use this in wlc code.
 					 * For wlc, use WL_REINIT_RC_VERSIONED_LAST
 					 */
@@ -2862,83 +2878,6 @@ typedef enum sup_auth_status {
 	WLC_SUP_KEYXCHANGE_WAIT_G1,	/**< Waiting to receive handshake msg G1 */
 	WLC_SUP_KEYXCHANGE_PREP_G2	/**< Preparing to send handshake msg G2 */
 } sup_auth_status_t;
-
-#ifndef BCMUTILS_ERR_CODES
-
-/* SAE (Simultaneous Authentication of Equals) error codes.
- * These error codes are local.
- */
-
-/*  SAE status codes are reserved from -3072 to -4095 (1K) */
-
-enum wl_sae_status {
-	WL_SAE_E_AUTH_FAILURE			= -3072,
-	/* Discard silently */
-	WL_SAE_E_AUTH_DISCARD			= -3073,
-	/* Authentication in progress */
-	WL_SAE_E_AUTH_CONTINUE			= -3074,
-	/* Invalid scalar/elt */
-	WL_SAE_E_AUTH_COMMIT_INVALID		= -3075,
-	/* Invalid confirm token */
-	WL_SAE_E_AUTH_CONFIRM_INVALID		= -3076,
-	/* Peer scalar validation failure */
-	WL_SAE_E_CRYPTO_SCALAR_VALIDATION	= -3077,
-	/* Peer element prime validation failure */
-	WL_SAE_E_CRYPTO_ELE_PRIME_VALIDATION	= -3078,
-	/* Peer element is not on the curve */
-	WL_SAE_E_CRYPTO_ELE_NOT_ON_CURVE	= -3079,
-	/* Generic EC error (eliptic curve related) */
-	WL_SAE_E_CRYPTO_EC_ERROR		= -3080,
-	/* Both local and peer mac addrs are same */
-	WL_SAE_E_CRYPTO_EQUAL_MACADDRS		= -3081,
-	/* Loop exceeded in deriving the scalar */
-	WL_SAE_E_CRYPTO_SCALAR_ITER_EXCEEDED	= -3082,
-	/* ECC group is unsupported */
-	WL_SAE_E_CRYPTO_UNSUPPORTED_GROUP	= -3083,
-	/* Exceeded the hunting-and-pecking counter */
-	WL_SAE_E_CRYPTO_PWE_COUNTER_EXCEEDED	= -3084,
-	/* SAE crypto component is not initialized */
-	WL_SAE_E_CRYPTO_NOT_INITED		= -3085,
-	/* bn_get has failed */
-	WL_SAE_E_CRYPTO_BN_GET_ERROR		= -3086,
-	/* bn_set has failed */
-	WL_SAE_E_CRYPTO_BN_SET_ERROR		= -3087,
-	/* PMK is not computed yet */
-	WL_SAE_E_CRYPTO_PMK_UNAVAILABLE		= -3088,
-	/* Peer confirm did not match */
-	WL_SAE_E_CRYPTO_CONFIRM_MISMATCH	= -3089,
-	/* Element K is at infinity no the curve */
-	WL_SAE_E_CRYPTO_KEY_AT_INFINITY		= -3090,
-	/* SAE Crypto private data magic number mismatch */
-	WL_SAE_E_CRYPTO_PRIV_MAGIC_MISMATCH	= -3091,
-	/* Max retry exhausted */
-	WL_SAE_E_MAX_RETRY_LIMIT_REACHED	= -3092,
-	/* peer sent password ID mismatch to local */
-	WL_SAE_E_AUTH_PEER_PWDID_MISMATCH	= -3093,
-	/* user not configured password */
-	WL_SAE_E_AUTH_PASSWORD_NOT_CONFIGURED	= -3094,
-	/* user not configured password ID */
-	WL_SAE_E_AUTH_PWDID_NOT_CONFIGURED	= -3095,
-	/* Anti-clogging token mismatch */
-	WL_SAE_E_AUTH_ANTI_CLOG_MISMATCH	= -3096,
-	/* SAE PWE method mismatch */
-	WL_SAE_E_AUTH_PWE_MISMATCH		= -3097,
-	/* SAE-PK validation failed */
-	WL_SAE_E_AUTH_PK_VALIDATION		= -3098
-};
-
-/* PMK manager block. Event codes from -5120 to -6143 */
-
-/* PSK hashing event codes */
-typedef enum wlc_pmk_psk_hash_status {
-	WL_PMK_E_PSK_HASH_FAILED =  -5120,
-	WL_PMK_E_PSK_HASH_DONE =    -5121,
-	WL_PMK_E_PSK_HASH_RUNNING = -5122,
-	WL_PMK_E_PSK_INVALID = -5123,
-	WL_PMK_E_PSK_NOMEM = -5124
-} wlc_pmk_psk_hash_status_t;
-
-#endif	/* BCMUTILS_ERR_CODES */
 
 /* Per-interface reportable stats types */
 enum wl_ifstats_xtlv_id {
@@ -3164,7 +3103,13 @@ enum wlc_capext_coex_subfeature_bitpos {
 	WLC_CAPEXT_COEX_BITPOS_LTECX_LBT	= 1,
 	WLC_CAPEXT_COEX_BITPOS_BTC_WIFI_PROT	= 2,
 	WLC_CAPEXT_COEX_BITPOS_RC1		= 3,
+#if defined(WL_RC2COEX) || defined(RC2CX)
+	WLC_CAPEXT_COEX_BITPOS_RC2		= 4,
+#endif /* WL_RC2COEX */
 	WLC_CAPEXT_COEX_BITPOS_SIB		= 5,
+#ifdef LR154CX
+	WLC_CAPEXT_COEX_BITPOS_154		= 6,
+#endif /* LR154CX */
 	WLC_CAPEXT_COEX_BITPOS_BT2G		= 7,
 	WLC_CAPEXT_COEX_BITPOS_BT5G		= 8,
 	WLC_CAPEXT_COEX_BITPOS_MAX
@@ -3210,6 +3155,17 @@ enum wlc_capext_eht_subfeature_bitpos {
 	WLC_CAPEXT_EHT_BITPOS_MLO		= 1,
 	WLC_CAPEXT_EHT_BITPOS_MAX
 };
+
+/* New SET2 Features cap bits should be added here */
+#define WLC_CAPEXT_FEATURE_SET2_BUCKET WLC_CAPEXT_FEATURE_SET1_MAX, \
+	WLC_CAPEXT_FEATURE_SET2_BUCKET_START		= 200, \
+	WLC_CAPEXT_FEATURE_BITPOS_CSI_DMA               = 201, \
+	WLC_CAPEXT_FEATURE_BITPOS_LPCAP                 = 202, \
+	WLC_CAPEXT_FEATURE_BITPOS_MRSNO_AP              = 203, \
+	WLC_CAPEXT_FEATURE_BITPOS_P2P2		        = 204, \
+	WLC_CAPEXT_FEATURE_BITPOS_HOST_PMKID		= 205, \
+	/* Add here */ \
+	WLC_CAPEXT_FEATURE_SET2_BUCKET_END
 
 /* WLC features bit positions in top level WLC feature id. Features mentioned below are reported */
 enum wlc_capext_feature_bitpos {
@@ -3378,7 +3334,13 @@ enum wlc_capext_feature_bitpos {
 	WLC_CAPEXT_FEATURE_BITPOS_MPF_SCAN		= 138,
 	WLC_CAPEXT_FEATURE_BITPOS_MRSNO			= 139,
 	WLC_CAPEXT_FEATURE_BITPOS_AOP_SCAN		= 140,
-
+	WLC_CAPEXT_FEATURE_BITPOS_TXSHAPER		= 141,
+	WLC_CAPEXT_FEATURE_BITPOS_SLIMEMLSR		= 142,
+	WLC_CAPEXT_FEATURE_BITPOS_SCF			= 143,
+	WLC_CAPEXT_FEATURE_BITPOS_AP_BCN_SSID_MITIGATE	= 144,
+	WLC_CAPEXT_FEATURE_BITPOS_SCAN_QUEUE_SUPPORT	= 145,
+	/* Please add SET2 features in WLC_CAPEXT_FEATURE_SET2_BUCKET */
+	WLC_CAPEXT_FEATURE_SET2_BUCKET,
 	WLC_CAPEXT_FEATURE_BITPOS_MAX
 };
 
