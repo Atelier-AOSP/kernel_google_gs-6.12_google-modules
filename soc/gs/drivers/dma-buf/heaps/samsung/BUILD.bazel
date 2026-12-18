@@ -111,6 +111,9 @@ ddk_module(
         "//private/devices/google/common:soc_is_zuma_or_zumapro": [
             "//private/google-modules/soc/gs/drivers/soc/google/gcma",
         ],
+        "//private/devices/google/common:soc_is_gs201": [
+            "//private/google-modules/soc/gs/drivers/soc/google/gcma",
+        ],
         "//conditions:default": [
         ],
     }),
