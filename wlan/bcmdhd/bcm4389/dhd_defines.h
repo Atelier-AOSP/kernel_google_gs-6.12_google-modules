@@ -132,7 +132,6 @@
 #define RX_PKT_POOL
 #define DHD_LB
 #define DHD_LB_RXP
-#define DHD_LB_TXP
 #define DHD_LB_STATS
 #define DHD_LB_PRIMARY_CPUS 0xF0
 #define DHD_LB_SECONDARY_CPUS 0x0E
@@ -381,7 +380,6 @@
 #define WL_5P9G
 #define WL_UNII4_CHAN
 #define USE_WL_TXBF
-#define CUSTOM_DPC_CPUCORE 0
 #define WL11U
 #define MFP
 #define DHD_WAKE_STATUS
@@ -391,7 +389,6 @@
 #define TSQ_MULTIPLIER 10
 #define PCIE_FULL_DONGLE
 #define BCMPCIE
-#define CUSTOM_DPC_PRIO_SETTING -1
 #define CUSTOM_AMPDU_BA_WSIZE 64
 #define PROP_TXSTATUS_VSDB
 #define BCM_ASLR_HEAP
