@@ -14426,7 +14426,7 @@ s32 wl_validate_bss_length(uint32 version, uint32 tot_len, uint32 ie_length)
 static s32 wl_update_bss_info(struct bcm_cfg80211 *cfg, struct net_device *ndev,
 	bool update_ssid, u8 *target_bssid)
 {
-	struct cfg80211_bss *bss;
+	struct cfg80211_bss *bss = NULL;
 	wl_bss_info_v109_t *bi;
 	struct wlc_ssid *ssid;
 	const struct bcm_tlv *tim;
@@ -14451,8 +14451,6 @@ static s32 wl_update_bss_info(struct bcm_cfg80211 *cfg, struct net_device *ndev,
 		WL_INFORM_MEM(("Update bssinfo for ASSOCIATED bssid\n"));
 		curbssid = wl_read_prof(cfg, ndev, WL_PROF_BSSID);
 	}
-	bss = CFG80211_GET_BSS(wiphy, NULL, curbssid,
-			ssid->SSID, ssid->SSID_len);
 	buf = (char *)MALLOCZ(cfg->osh, WL_EXTRA_BUF_MAX);
 	if (!buf) {
 		WL_ERR(("buffer alloc failed.\n"));
@@ -14490,6 +14488,8 @@ static s32 wl_update_bss_info(struct bcm_cfg80211 *cfg, struct net_device *ndev,
 	}
 	wl_update_prof(cfg, ndev, NULL, &chspec, WL_PROF_CHAN);
 
+	bss = CFG80211_GET_BSS(wiphy, NULL, curbssid,
+			ssid->SSID, ssid->SSID_len);
 	if (!bss) {
 		if (memcmp(bi->BSSID.octet, curbssid, ETHER_ADDR_LEN)) {
 			WL_ERR(("Bssid doesn't match\n"));
@@ -14522,8 +14522,6 @@ static s32 wl_update_bss_info(struct bcm_cfg80211 *cfg, struct net_device *ndev,
 		ie_len = bss->len_information_elements;
 #endif /* WL_CFG80211_P2P_DEV_IF */
 		beacon_interval = bss->beacon_interval;
-
-		CFG80211_PUT_BSS(wiphy, bss);
 	}
 
 	tim = bcm_parse_tlvs(ie, ie_len, WLAN_EID_TIM);
@@ -14548,6 +14546,11 @@ static s32 wl_update_bss_info(struct bcm_cfg80211 *cfg, struct net_device *ndev,
 	wl_update_prof(cfg, ndev, NULL, &dtim_period, WL_PROF_DTIMPERIOD);
 
 update_bss_info_out:
+	/* ie points into the bss, so only put it once we're done parsing */
+	if (bss) {
+		CFG80211_PUT_BSS(wiphy, bss);
+	}
+
 	if (unlikely(err)) {
 		WL_ERR(("Failed with error %d\n", err));
 	}
@@ -15033,6 +15036,11 @@ wl_bss_connect_done(struct bcm_cfg80211 *cfg, struct net_device *ndev,
 #ifdef WL_FILS
 	if ((sec->auth_type == NL80211_AUTHTYPE_FILS_SK_PFS) ||
 		(sec->auth_type == NL80211_AUTHTYPE_FILS_SK)) {
+		/* wl_fillup_resp_params() takes its own reference */
+		if (bss) {
+			CFG80211_PUT_BSS(bcmcfg_to_wiphy(cfg), bss);
+		}
+
 		if ((err = wl_get_fils_connect_params(cfg, ndev)) != BCME_OK) {
 			WL_ERR(("FILS params fetch failed.\n"));
 			goto exit;
