@@ -574,8 +574,7 @@ static void request_to_sw_fifo(struct eh_device *eh_dev,
 	fifo->count++;
 	spin_unlock(&fifo->lock);
 
-	/* spin_unlock() provides a barrier before waitqueue_active() */
-	if (waitqueue_active(&eh_dev->comp_wq))
+	if (wq_has_sleeper(&eh_dev->comp_wq))
 		wake_up(&eh_dev->comp_wq);
 }
 
@@ -644,8 +643,7 @@ static int request_to_hw_fifo(struct eh_device *eh_dev, struct page *page,
 	update_fifo_write_index(eh_dev);
 	spin_unlock(&eh_dev->fifo_prod_lock);
 
-	/* spin_unlock() provides a barrier before waitqueue_active() */
-	if (wake_up && waitqueue_active(&eh_dev->comp_wq))
+	if (wake_up && wq_has_sleeper(&eh_dev->comp_wq))
 		wake_up(&eh_dev->comp_wq);
 
 	return 0;
